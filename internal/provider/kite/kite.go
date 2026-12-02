@@ -2,15 +2,18 @@ package kite
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
 
 	"github.com/prabhatrastogik/stock-data-extract/internal/provider"
 )
+
+const maxAttempts = 3
 
 type KiteProvider struct {
 	kc             *kiteconnect.Client
@@ -24,6 +27,12 @@ func New(apiKey, accessToken string, rps int) *KiteProvider {
 	return &KiteProvider{kc: kc, limiter: NewLimiter(rps)}
 }
 
+// SetBaseURI points the API client at a different host. Used by end-to-end
+// tests to substitute a fake Kite server; production uses the library default.
+func (p *KiteProvider) SetBaseURI(uri string) {
+	p.kc.SetBaseURI(uri)
+}
+
 func (p *KiteProvider) SetAccessToken(token string) {
 	p.kc.SetAccessToken(token)
 }
@@ -32,14 +41,13 @@ func (p *KiteProvider) ValidateToken(ctx context.Context) error {
 	if err := p.limiter.Wait(ctx); err != nil {
 		return err
 	}
-	_, err := p.kc.GetUserProfile()
-	if err != nil {
-		return fmt.Errorf("token validation failed: %w", err)
+	if _, err := p.kc.GetUserProfile(); err != nil {
+		return fmt.Errorf("token validation failed: %w", classify(err))
 	}
 	return nil
 }
 
-// Historical fetches OHLC candles with automatic retry on rate-limit errors.
+// Historical fetches OHLC candles, retrying rate-limit and transient server errors.
 func (p *KiteProvider) Historical(
 	ctx context.Context,
 	token string,
@@ -48,39 +56,20 @@ func (p *KiteProvider) Historical(
 	continuous bool,
 	oi bool,
 ) ([]provider.Candle, error) {
-	if err := p.limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
-
 	tokenInt, err := strconv.Atoi(token)
 	if err != nil {
 		return nil, fmt.Errorf("invalid token %q: %w", token, err)
 	}
-
 	kiteInterval := mapInterval(interval)
 
 	var raw []kiteconnect.HistoricalData
-	backoff := p.initialBackoff
-	if backoff == 0 {
-		backoff = time.Second
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		raw, err = p.kc.GetHistoricalData(tokenInt, kiteInterval, from, to, continuous, oi)
-		if err == nil {
-			break
-		}
-		if !isRateLimitError(err) {
-			return nil, fmt.Errorf("historical data token %s: %w", token, err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff):
-			backoff *= 2
-		}
-	}
+	err = p.withRetry(ctx, func() error {
+		var callErr error
+		raw, callErr = p.kc.GetHistoricalData(tokenInt, kiteInterval, from, to, continuous, oi)
+		return callErr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("historical data token %s after retries: %w", token, err)
+		return nil, fmt.Errorf("historical data token %s: %w", token, err)
 	}
 
 	candles := make([]provider.Candle, 0, len(raw))
@@ -98,6 +87,38 @@ func (p *KiteProvider) Historical(
 	return candles, nil
 }
 
+// withRetry runs call up to maxAttempts times, waiting on the rate limiter before
+// each attempt and backing off exponentially between retryable failures. The
+// returned error is classified (see classify).
+func (p *KiteProvider) withRetry(ctx context.Context, call func() error) error {
+	backoff := p.initialBackoff
+	if backoff == 0 {
+		backoff = time.Second
+	}
+	var err error
+	for attempt := 1; ; attempt++ {
+		if waitErr := p.limiter.Wait(ctx); waitErr != nil {
+			return waitErr
+		}
+		err = call()
+		if err == nil {
+			return nil
+		}
+		if !isRetryable(err) {
+			return classify(err)
+		}
+		if attempt == maxAttempts {
+			return fmt.Errorf("after %d attempts: %w", attempt, classify(err))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+			backoff *= 2
+		}
+	}
+}
+
 func mapInterval(interval string) string {
 	if interval == "15min" {
 		return "15minute"
@@ -105,10 +126,29 @@ func mapInterval(interval string) string {
 	return interval
 }
 
-func isRateLimitError(err error) bool {
-	if err == nil {
+// isRetryable reports whether a Kite error is worth retrying: HTTP 429 (rate
+// limit) or any 5xx / network failure. gokiteconnect's Error() returns only the
+// message text, so classification must use the typed error's Code field.
+func isRetryable(err error) bool {
+	var ke kiteconnect.Error
+	if !errors.As(err, &ke) {
 		return false
 	}
-	s := err.Error()
-	return strings.Contains(s, "429") || strings.Contains(s, "rate limit") || strings.Contains(s, "Too Many")
+	return ke.Code == http.StatusTooManyRequests || ke.Code >= http.StatusInternalServerError
+}
+
+// classify wraps Kite errors with the provider sentinel errors so callers can
+// react without knowing about gokiteconnect.
+func classify(err error) error {
+	var ke kiteconnect.Error
+	if !errors.As(err, &ke) {
+		return err
+	}
+	switch {
+	case ke.ErrorType == kiteconnect.TokenError || ke.Code == http.StatusUnauthorized:
+		return fmt.Errorf("%w: %v", provider.ErrAuth, err)
+	case ke.Code == http.StatusBadRequest:
+		return fmt.Errorf("%w: %v", provider.ErrBadRequest, err)
+	}
+	return err
 }

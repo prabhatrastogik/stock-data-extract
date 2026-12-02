@@ -2,179 +2,145 @@ package extractor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"strings"
+	"strconv"
 	"time"
 
-	"github.com/prabhatrastogik/stock-data-extract/internal/config"
 	"github.com/prabhatrastogik/stock-data-extract/internal/provider"
 	pq "github.com/prabhatrastogik/stock-data-extract/internal/storage/parquet"
-	r2client "github.com/prabhatrastogik/stock-data-extract/internal/storage/r2"
-	"github.com/prabhatrastogik/stock-data-extract/internal/storage/sqlite"
 )
 
-type OptionsExtractor struct {
-	provider provider.Provider
-	r2       r2client.BlobStore
-	db       *sqlite.DB
-	cfg      *config.Config
-}
+// optionPasses is how many times a period is attempted for contracts that
+// failed with a transient error, on top of the provider's own retries.
+const optionPasses = 2
 
-func NewOptionsExtractor(p provider.Provider, r2 r2client.BlobStore, db *sqlite.DB, cfg *config.Config) *OptionsExtractor {
-	return &OptionsExtractor{provider: p, r2: r2, db: db, cfg: cfg}
-}
-
-func (o *OptionsExtractor) Backfill(ctx context.Context, interval string, startDate, endDate time.Time) error {
-	for _, underlying := range o.cfg.Extraction.Options.Underlyings {
-		if err := ctx.Err(); err != nil {
+// runOptionsUnderlyings extracts every configured underlying. Checkpoints are
+// per underlying, with the same rules as runSeries: in incremental mode an
+// underlying without a checkpoint fetches only end and does not create one.
+func (d *Deps) runOptionsUnderlyings(ctx context.Context, sess *session, tag, interval string, start, end time.Time, incremental, fromStart bool) error {
+	failed := 0
+	underlyings := d.Cfg.Extraction.Options.Underlyings
+	for _, underlying := range underlyings {
+		from, advance := start, true
+		last, found, err := d.DB.GetOptionsLastDate(underlying, interval)
+		if err != nil {
 			return err
 		}
-		if err := o.extractUnderlying(ctx, underlying, interval, startDate, endDate); err != nil {
-			log.Printf("[options] %s %s: %v (continuing)", underlying, interval, err)
+		switch {
+		case found && !fromStart:
+			from = last.AddDate(0, 0, 1)
+		case incremental:
+			from, advance = end, false
 		}
+		if from.After(end) {
+			continue
+		}
+
+		if err := d.extractUnderlying(ctx, sess, tag, underlying, interval, from, end, advance); err != nil {
+			if fatal(err) {
+				return fmt.Errorf("%s %s: %w", tag, underlying, err)
+			}
+			log.Printf("[%s] %s %s: %v (will retry next run)", tag, underlying, interval, err)
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%s: %d of %d underlyings incomplete", tag, failed, len(underlyings))
 	}
 	return nil
 }
 
-func (o *OptionsExtractor) RunIncremental(ctx context.Context, interval string, yesterday time.Time) error {
-	for _, underlying := range o.cfg.Extraction.Options.Underlyings {
-		if err := ctx.Err(); err != nil {
+func (d *Deps) extractUnderlying(ctx context.Context, sess *session, tag, underlying, interval string, from, to time.Time, advance bool) error {
+	var contracts []pq.InstrumentRecord
+	for _, exchange := range d.Cfg.Extraction.Options.Exchanges {
+		c, err := d.DB.LatestOptionContracts(exchange, underlying)
+		if err != nil {
 			return err
 		}
-		if err := o.extractUnderlying(ctx, underlying, interval, yesterday, yesterday); err != nil {
-			log.Printf("[options] incremental %s %s: %v (continuing)", underlying, interval, err)
-		}
+		contracts = append(contracts, c...)
 	}
-	return nil
-}
-
-func (o *OptionsExtractor) extractUnderlying(ctx context.Context, underlying, interval string, startDate, endDate time.Time) error {
-	startFrom := startDate
-	if last, found, err := o.db.GetOptionsLastDate(underlying, interval); err != nil {
-		return err
-	} else if found {
-		startFrom = last.AddDate(0, 0, 1)
-	}
-
-	if startFrom.After(endDate) {
-		return nil
-	}
-
-	// Load CE and PE contracts for this underlying across all configured exchanges.
-	var ceInsts, peInsts []pq.InstrumentRecord
-	for _, exchange := range o.cfg.Extraction.Options.Exchanges {
-		ce, err := o.db.LatestInstruments(exchange, "CE")
-		if err != nil {
-			return fmt.Errorf("load CE instruments %s: %w", exchange, err)
-		}
-		pe, err := o.db.LatestInstruments(exchange, "PE")
-		if err != nil {
-			return fmt.Errorf("load PE instruments %s: %w", exchange, err)
-		}
-		ceInsts = append(ceInsts, ce...)
-		peInsts = append(peInsts, pe...)
-	}
-
-	contracts := filterByUnderlying(underlying, append(ceInsts, peInsts...))
 	if len(contracts) == 0 {
-		log.Printf("[options] no contracts found for %s", underlying)
-		return nil
+		return fmt.Errorf("no option contracts found for %s — check the underlying name", underlying)
 	}
 
-	log.Printf("[options] %s %s: %d contracts, %s → %s", underlying, interval, len(contracts), startFrom.Format("2006-01-02"), endDate.Format("2006-01-02"))
+	log.Printf("[%s] %s %s: %d contracts, %s → %s", tag, underlying, interval, len(contracts), from.Format("2006-01-02"), to.Format("2006-01-02"))
 
-	chunkDays := o.cfg.Kite.ChunkDays[interval]
-	if chunkDays == 0 {
-		chunkDays = 60
-	}
-
-	chunks := chunkDateRange(startFrom, endDate, chunkDays)
-
-	for _, chunk := range chunks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		allOK := true
-		subChunks := splitByPeriod(chunk[0], chunk[1], interval)
-		for _, sc := range subChunks {
-			// Accumulate all records for this period across all contracts
-			keyRecords := make(map[string][]pq.OptionCandleRecord)
-
-			for _, contract := range contracts {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				token := fmt.Sprintf("%d", contract.Token)
-				candles, err := o.provider.Historical(ctx, token, interval, sc[0], sc[1], false, true)
-				if err != nil {
-					if isAuthError(err) {
-						return fmt.Errorf("access token invalid or expired — run token-refresh: %w", err)
-					}
-					log.Printf("[options] %s %s token %s: %v (skipping)", underlying, interval, token, err)
-					allOK = false
-					continue
-				}
-				if len(candles) == 0 {
-					continue
-				}
-
-				expiryStr := contract.Expiry
-				strike := contract.Strike
-				optType := contract.InstrumentType
-
-				for _, c := range candles {
-					rec := pq.OptionCandleRecord{
-						Timestamp:  c.Time.UnixMicro(),
-						Expiry:     expiryStr,
-						Strike:     strike,
-						OptionType: optType,
-						Open:       c.Open,
-						High:       c.High,
-						Low:        c.Low,
-						Close:      c.Close,
-						Volume:     c.Volume,
-						OI:         c.OI,
-					}
-					key := optionsKey(underlying, sc[0], interval)
-					keyRecords[key] = append(keyRecords[key], rec)
-				}
-			}
-
-			for key, records := range keyRecords {
-				if err := pq.AppendOptionCandles(ctx, o.r2, key, records); err != nil {
-					return fmt.Errorf("append option candles %s: %w", key, err)
-				}
+	for _, chunk := range chunkDateRange(from, to, d.chunkDays(interval)) {
+		for _, sc := range splitByPeriod(chunk[0], chunk[1], interval) {
+			if err := d.extractOptionPeriod(ctx, sess, tag, underlying, interval, contracts, sc[0], sc[1]); err != nil {
+				return err
 			}
 		}
-
-		// Only advance checkpoint if every contract fetch succeeded.
-		// On restart the chunk will be re-fetched; Parquet writes are idempotent.
-		if allOK {
-			if err := o.db.SetOptionsLastDate(underlying, interval, chunk[1]); err != nil {
+		if advance {
+			if err := d.DB.SetOptionsLastDate(underlying, interval, chunk[1]); err != nil {
 				return err
 			}
 		}
 	}
-
-	log.Printf("[options] done: %s %s", underlying, interval)
 	return nil
 }
 
-// filterByUnderlying selects contracts whose TradingSymbol starts with the
-// underlying name (e.g. "NIFTY25JULFUT", "RELIANCE24DEC3000CE"). This is
-// correct for both index and stock options; using r.Name would fail for stock
-// options where Kite's name field is the full company name (e.g.
-// "RELIANCE INDUSTRIES"), not the symbol.
-func filterByUnderlying(underlying string, records []pq.InstrumentRecord) []pq.InstrumentRecord {
-	var out []pq.InstrumentRecord
-	for _, r := range records {
-		if strings.HasPrefix(r.TradingSymbol, underlying) {
-			out = append(out, r)
+// extractOptionPeriod fetches one partition period for every contract and writes
+// the results in a single AppendOptionCandles call. Contracts the provider
+// rejects as bad requests are skipped (they will never succeed and must not
+// stall the underlying). Transiently failing contracts get another pass; if any
+// still fail, what was fetched is written and an error is returned so the
+// checkpoint is not advanced.
+func (d *Deps) extractOptionPeriod(ctx context.Context, sess *session, tag, underlying, interval string, contracts []pq.InstrumentRecord, from, to time.Time) error {
+	var records []pq.OptionCandleRecord
+	pending := contracts
+	var lastErr error
+
+	for pass := 0; pass < optionPasses && len(pending) > 0; pass++ {
+		var retry []pq.InstrumentRecord
+		for _, c := range pending {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			token := strconv.FormatInt(c.Token, 10)
+			candles, err := sess.historical(ctx, token, interval, from, endOfDay(to, interval), true)
+			switch {
+			case err == nil:
+			case fatal(err):
+				return err
+			case errors.Is(err, provider.ErrBadRequest):
+				log.Printf("[%s] %s %s: rejected by provider, skipping: %v", tag, underlying, c.TradingSymbol, err)
+				continue
+			default:
+				lastErr = err
+				retry = append(retry, c)
+				continue
+			}
+			for _, candle := range candles {
+				records = append(records, pq.OptionCandleRecord{
+					Timestamp:  candle.Time.UnixMicro(),
+					Expiry:     c.Expiry,
+					Strike:     c.Strike,
+					OptionType: c.InstrumentType,
+					Open:       candle.Open,
+					High:       candle.High,
+					Low:        candle.Low,
+					Close:      candle.Close,
+					Volume:     candle.Volume,
+					OI:         candle.OI,
+				})
+			}
+		}
+		pending = retry
+	}
+
+	if len(records) > 0 {
+		key := optionsKey(underlying, from, interval)
+		if err := pq.AppendOptionCandles(ctx, d.Store, key, records); err != nil {
+			return fmt.Errorf("write %s: %w", key, err)
 		}
 	}
-	return out
+	if len(pending) > 0 {
+		return fmt.Errorf("%d contracts failed for %s..%s (last error: %w)", len(pending), from.Format("2006-01-02"), to.Format("2006-01-02"), lastErr)
+	}
+	return nil
 }
 
 func optionsKey(underlying string, t time.Time, interval string) string {

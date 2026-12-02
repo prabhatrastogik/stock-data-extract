@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prabhatrastogik/stock-data-extract/internal/provider"
 )
 
 // newTestProvider creates a KiteProvider wired to handler via an httptest.Server.
@@ -293,7 +295,7 @@ func TestHistorical_RateLimitRetries(t *testing.T) {
 		if n < 3 {
 			// First two attempts hit rate limit.
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = fmt.Fprint(w, errorEnvelope("GeneralException", "Too Many Requests"))
+			_, _ = fmt.Fprint(w, errorEnvelope("NetworkException", "Too many requests"))
 			return
 		}
 		_, _ = fmt.Fprint(w, singleCandleBody)
@@ -318,7 +320,7 @@ func TestHistorical_RateLimitExhausted(t *testing.T) {
 		atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = fmt.Fprint(w, errorEnvelope("GeneralException", "Too Many Requests"))
+		_, _ = fmt.Fprint(w, errorEnvelope("NetworkException", "Too many requests"))
 	}))
 
 	from := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
@@ -326,7 +328,7 @@ func TestHistorical_RateLimitExhausted(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error after exhausting retries")
 	}
-	if !strings.Contains(err.Error(), "after retries") {
+	if !strings.Contains(err.Error(), "after 3 attempts") {
 		t.Errorf("unexpected error message: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 3 {
@@ -390,24 +392,83 @@ func TestMapInterval(t *testing.T) {
 	}
 }
 
-func TestIsRateLimitError(t *testing.T) {
+func TestHistorical_ServerErrorRetried(t *testing.T) {
+	var calls int32
+	p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, errorEnvelope("NetworkException", "Gateway error"))
+			return
+		}
+		_, _ = fmt.Fprint(w, singleCandleBody)
+	}))
+
+	from := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	if _, err := p.Historical(context.Background(), "12345", "day", from, from, false, false); err != nil {
+		t.Fatalf("expected retry to succeed, got: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("expected 2 HTTP calls, got %d", got)
+	}
+}
+
+func TestHistorical_ErrorClassification(t *testing.T) {
 	tests := []struct {
-		name string
-		err  error
-		want bool
+		name    string
+		status  int
+		errType string
+		want    error
 	}{
-		{"nil", nil, false},
-		{"contains 429", errors.New("HTTP 429 error"), true},
-		{"contains rate limit", errors.New("rate limit exceeded"), true},
-		{"contains Too Many", errors.New("Too Many Requests"), true},
-		{"unrelated error", errors.New("invalid token"), false},
-		{"empty message", errors.New(""), false},
+		{"token exception is ErrAuth", http.StatusForbidden, "TokenException", provider.ErrAuth},
+		{"input exception is ErrBadRequest", http.StatusBadRequest, "InputException", provider.ErrBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isRateLimitError(tt.err); got != tt.want {
-				t.Errorf("isRateLimitError(%v) = %v, want %v", tt.err, got, tt.want)
+			p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				_, _ = fmt.Fprint(w, errorEnvelope(tt.errType, "nope"))
+			}))
+			from := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+			_, err := p.Historical(context.Background(), "12345", "day", from, from, false, false)
+			if !errors.Is(err, tt.want) {
+				t.Errorf("want errors.Is(err, %v), got %v", tt.want, err)
 			}
 		})
+	}
+}
+
+func TestHistorical_PermissionErrorIsNotAuth(t *testing.T) {
+	p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprint(w, errorEnvelope("PermissionException", "No historical data subscription"))
+	}))
+	from := time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC)
+	_, err := p.Historical(context.Background(), "12345", "day", from, from, false, false)
+	if err == nil || errors.Is(err, provider.ErrAuth) {
+		t.Errorf("PermissionException must not be treated as a refreshable auth error, got %v", err)
+	}
+}
+
+func TestInstruments_RateLimitRetried(t *testing.T) {
+	var calls int32
+	p := newTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, errorEnvelope("NetworkException", "Too many requests"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv")
+		_, _ = fmt.Fprint(w, "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange\n")
+	}))
+	if _, err := p.Instruments(context.Background(), "NSE"); err != nil {
+		t.Fatalf("expected retry to succeed, got: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("expected 2 HTTP calls, got %d", got)
 	}
 }

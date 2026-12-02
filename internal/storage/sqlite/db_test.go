@@ -187,3 +187,64 @@ func TestFnOEquityInstruments_EmptyFuturesExchanges(t *testing.T) {
 		t.Errorf("want 1 record, got %d", len(recs))
 	}
 }
+
+// Regression: a newer snapshot for one exchange must not hide another
+// exchange's older snapshot (previously MAX(snapshot_date) was global).
+func TestLatestInstruments_SnapshotIsPerExchange(t *testing.T) {
+	db := openTestDB(t)
+	d1 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	d2 := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	if err := db.UpsertInstruments(d1, []pq.InstrumentRecord{{Token: 1, TradingSymbol: "RELIANCE", Exchange: "NSE", InstrumentType: "EQ"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertInstruments(d2, []pq.InstrumentRecord{{Token: 2, TradingSymbol: "RELIANCE24JANFUT", Name: "RELIANCE", Exchange: "NFO", InstrumentType: "FUT"}}); err != nil {
+		t.Fatal(err)
+	}
+	eq, err := db.LatestInstruments("NSE", "EQ")
+	if err != nil || len(eq) != 1 {
+		t.Fatalf("NSE EQ from its own latest snapshot: want 1, got %d (err=%v)", len(eq), err)
+	}
+	fno, err := db.FnOEquityInstruments("NSE", []string{"NFO"})
+	if err != nil || len(fno) != 1 {
+		t.Errorf("F&O cross-reference across snapshot dates: want 1, got %d (err=%v)", len(fno), err)
+	}
+}
+
+func TestLatestOptionContracts_ExactName(t *testing.T) {
+	db := openTestDB(t)
+	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := db.UpsertInstruments(day, []pq.InstrumentRecord{
+		{Token: 1, TradingSymbol: "NIFTY24JAN18000CE", Name: "NIFTY", Exchange: "NFO", InstrumentType: "CE"},
+		{Token: 2, TradingSymbol: "NIFTY24JAN18000PE", Name: "NIFTY", Exchange: "NFO", InstrumentType: "PE"},
+		{Token: 3, TradingSymbol: "NIFTY24JANFUT", Name: "NIFTY", Exchange: "NFO", InstrumentType: "FUT"},
+		{Token: 4, TradingSymbol: "NIFTYNXT5024JAN60000CE", Name: "NIFTYNXT50", Exchange: "NFO", InstrumentType: "CE"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.LatestOptionContracts("NFO", "NIFTY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("want only NIFTY CE+PE (2), got %d: %v", len(got), got)
+	}
+}
+
+func TestPruneInstruments(t *testing.T) {
+	db := openTestDB(t)
+	for i, day := range []time.Time{
+		time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2024, 1, 5, 0, 0, 0, 0, time.UTC),
+	} {
+		if err := db.UpsertInstruments(day, []pq.InstrumentRecord{{Token: int64(i + 1), TradingSymbol: "X", Exchange: "NSE", InstrumentType: "EQ"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := db.PruneInstruments(time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC))
+	if err != nil || n != 1 {
+		t.Errorf("want 1 row pruned, got %d (err=%v)", n, err)
+	}
+	if ok, _ := db.HasInstruments("NSE"); !ok {
+		t.Error("recent snapshot must survive pruning")
+	}
+}

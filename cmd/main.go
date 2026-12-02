@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+	// Embed the IANA timezone database so cron.timezone (e.g. Asia/Kolkata)
+	// resolves on hosts without /usr/share/zoneinfo (minimal VPS images).
+	_ "time/tzdata"
 
 	"github.com/prabhatrastogik/stock-data-extract/internal/config"
 	"github.com/prabhatrastogik/stock-data-extract/internal/extractor"
@@ -19,11 +22,20 @@ import (
 	"github.com/prabhatrastogik/stock-data-extract/internal/storage/sqlite"
 )
 
+const usage = `usage: stock-data-extract <command> [flags]
+
+commands:
+  run                                     start the cron scheduler
+  incremental                             run one incremental pass now
+  backfill --type T [--interval I] [--from-start]
+                                          historical backfill (T: equity|futures|options)
+  verify [--type T] [--interval I]        report gaps between checkpoints and R2 data
+  token-refresh                           automated Kite login; prints an access token`
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: stock-data-extract <command>")
-		fmt.Fprintln(os.Stderr, "commands: run, incremental, backfill, token-refresh")
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
 	}
 
 	// token-refresh needs no config, SQLite, or R2 — dispatch before any initialisation
@@ -41,6 +53,16 @@ func main() {
 		log.Fatalf("sqlite dir: %v", err)
 	}
 
+	// Every command except verify writes SQLite and R2; only one such process
+	// may run at a time against the same database.
+	if os.Args[1] != "verify" {
+		unlock, err := lockDB(cfg.SQLitePath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer unlock()
+	}
+
 	db, err := sqlite.Open(cfg.SQLitePath)
 	if err != nil {
 		log.Fatalf("sqlite: %v", err)
@@ -52,6 +74,7 @@ func main() {
 		mustEnv("R2_ACCESS_KEY_ID"),
 		mustEnv("R2_SECRET_ACCESS_KEY"),
 		cfg.R2Bucket,
+		os.Getenv("R2_ENDPOINT"), // test-only override (MinIO)
 	)
 
 	kiteProvider := kiteprovider.New(
@@ -59,136 +82,191 @@ func main() {
 		os.Getenv("KITE_ACCESS_TOKEN"), // optional if auto-refresh credentials are set
 		cfg.Kite.RateLimitRPS,
 	)
-
-	autoRefreshCfg := buildAutoRefreshConfig()
-
-	switch os.Args[1] {
-	case "run":
-		runScheduler(cfg, kiteProvider, r2, db, autoRefreshCfg)
-
-	case "incremental":
-		runIncremental(cfg, kiteProvider, r2, db, autoRefreshCfg)
-
-	case "backfill":
-		runBackfill(cfg, kiteProvider, r2, db, autoRefreshCfg, os.Args[2:])
-
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
-		os.Exit(1)
-	}
-}
-
-func runScheduler(
-	cfg *config.Config,
-	kiteProvider *kiteprovider.KiteProvider,
-	r2 *r2client.Client,
-	db *sqlite.DB,
-	autoRefreshCfg *extractor.AutoRefreshConfig,
-) {
-	if cfg.Cron.Schedule == "" {
-		log.Fatal("cron.schedule is required in config.yaml for the run command")
+	if uri := os.Getenv("KITE_API_BASE_URI"); uri != "" { // test-only override (fake Kite)
+		kiteProvider.SetBaseURI(uri)
 	}
 
-	inc := extractor.NewIncrementalExtractor(kiteProvider, r2, db, cfg, autoRefreshCfg)
-	bf := extractor.NewBackfiller(kiteProvider, r2, db, cfg, autoRefreshCfg)
-	sched := scheduler.New(inc, bf, cfg)
-
-	if err := sched.Start(); err != nil {
-		log.Fatalf("scheduler start: %v", err)
+	deps := extractor.Deps{
+		Provider: kiteProvider,
+		Store:    r2,
+		DB:       db,
+		Cfg:      cfg,
+		Refresh:  buildRefresher(),
 	}
 
-	log.Printf("Scheduler started. Incremental: %s  Backfill: %s", cfg.Cron.Schedule, cfg.Cron.BackfillSchedule)
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-
-	log.Println("Shutting down...")
-	sched.Stop()
-}
-
-func runIncremental(
-	cfg *config.Config,
-	kiteProvider *kiteprovider.KiteProvider,
-	r2 *r2client.Client,
-	db *sqlite.DB,
-	autoRefreshCfg *extractor.AutoRefreshConfig,
-) {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	inc := extractor.NewIncrementalExtractor(kiteProvider, r2, db, cfg, autoRefreshCfg)
-	if err := inc.Run(ctx); err != nil {
-		log.Fatalf("incremental failed: %v", err)
+	var cmdErr error
+	switch os.Args[1] {
+	case "run":
+		cmdErr = runScheduler(ctx, cfg, deps)
+	case "incremental":
+		cmdErr = extractor.NewIncrementalExtractor(deps).Run(ctx)
+	case "backfill":
+		cmdErr = runBackfill(ctx, cfg, deps, os.Args[2:])
+	case "verify":
+		cmdErr = runVerify(ctx, cfg, deps, os.Args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n%s\n", os.Args[1], usage)
+		os.Exit(2)
 	}
-	log.Println("Incremental complete.")
+	if cmdErr != nil {
+		// log.Fatal would skip the deferred unlock and db.Close.
+		log.Printf("%s failed: %v", os.Args[1], cmdErr)
+		cancel()
+		_ = db.Close()
+		os.Exit(1)
+	}
+	log.Printf("%s complete.", os.Args[1])
 }
 
-func runBackfill(
-	cfg *config.Config,
-	kiteProvider *kiteprovider.KiteProvider,
-	r2 *r2client.Client,
-	db *sqlite.DB,
-	autoRefreshCfg *extractor.AutoRefreshConfig,
-	args []string,
-) {
+func runScheduler(ctx context.Context, cfg *config.Config, deps extractor.Deps) error {
+	if cfg.Cron.Schedule == "" {
+		return fmt.Errorf("cron.schedule is required in config.yaml for the run command")
+	}
+
+	sched, err := scheduler.New(extractor.NewIncrementalExtractor(deps), extractor.NewBackfiller(deps), cfg)
+	if err != nil {
+		return err
+	}
+	if err := sched.Start(); err != nil {
+		return fmt.Errorf("scheduler start: %w", err)
+	}
+	log.Printf("Scheduler started (%s). Incremental: %q  Backfill: %q",
+		cfg.Cron.Timezone, cfg.Cron.Schedule, cfg.Cron.BackfillSchedule)
+
+	<-ctx.Done()
+	log.Println("Shutting down...")
+	sched.Stop()
+	return nil
+}
+
+func runBackfill(ctx context.Context, cfg *config.Config, deps extractor.Deps, args []string) error {
 	fs := flag.NewFlagSet("backfill", flag.ExitOnError)
 	assetType := fs.String("type", "", "equity|futures|options")
 	interval := fs.String("interval", "day", "day|15min")
-	if err := fs.Parse(args); err != nil {
-		log.Fatal(err)
-	}
+	fromStart := fs.Bool("from-start", false, "ignore checkpoints and re-fetch from backfill_from (repairs gaps; writes are idempotent)")
+	_ = fs.Parse(args)
 
-	if *assetType == "" {
-		log.Fatal("--type is required: equity, futures, or options")
-	}
-
-	var startDateStr string
-	switch *assetType {
-	case "futures":
-		startDateStr = cfg.Extraction.Futures.BackfillFrom[*interval]
-	case "options":
-		startDateStr = cfg.Extraction.Options.BackfillFrom[*interval]
-	default:
-		startDateStr = cfg.Extraction.Equity.BackfillFrom[*interval]
-	}
-
-	startDate, err := time.Parse("2006-01-02", startDateStr)
+	backfillFrom, err := backfillFromFor(cfg, *assetType)
 	if err != nil {
-		log.Fatalf("invalid backfill_from date %q: %v", startDateStr, err)
+		return err
+	}
+	startStr, ok := backfillFrom[*interval]
+	if !ok {
+		return fmt.Errorf("no extraction.%s.backfill_from.%s in config", *assetType, *interval)
+	}
+	startDate, err := time.Parse("2006-01-02", startStr)
+	if err != nil {
+		return fmt.Errorf("invalid backfill_from date %q: %w", startStr, err)
 	}
 
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	bf := extractor.NewBackfiller(kiteProvider, r2, db, cfg, autoRefreshCfg)
 	bcfg := extractor.BackfillConfig{
 		Type:      *assetType,
 		Interval:  *interval,
 		StartDate: startDate,
-		EndDate:   extractor.LastTradingDay(today),
+		EndDate:   extractor.LastTradingDay(extractor.MarketDate(time.Now())),
+		FromStart: *fromStart,
+	}
+	log.Printf("Starting backfill: type=%s interval=%s from=%s to=%s from-start=%v",
+		bcfg.Type, bcfg.Interval, startStr, bcfg.EndDate.Format("2006-01-02"), bcfg.FromStart)
+	return extractor.NewBackfiller(deps).Run(ctx, bcfg)
+}
+
+func runVerify(ctx context.Context, cfg *config.Config, deps extractor.Deps, args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	only := fs.String("type", "", "equity|futures|options (default: all)")
+	onlyInterval := fs.String("interval", "", "day|15min (default: all configured)")
+	_ = fs.Parse(args)
+
+	ext := cfg.Extraction
+	targets := []struct {
+		assetType string
+		intervals []string
+	}{
+		{"equity", ext.Equity.Intervals},
+		{"futures", ext.Futures.Intervals},
+		{"options", ext.Options.Intervals},
 	}
 
-	log.Printf("Starting backfill: type=%s interval=%s from=%s", *assetType, *interval, startDate.Format("2006-01-02"))
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	if err := bf.Run(ctx, bcfg); err != nil {
-		log.Fatalf("backfill failed: %v", err)
+	problems := 0
+	for _, tg := range targets {
+		if *only != "" && *only != tg.assetType {
+			continue
+		}
+		for _, iv := range tg.intervals {
+			if *onlyInterval != "" && *onlyInterval != iv {
+				continue
+			}
+			results, err := extractor.Verify(ctx, deps, tg.assetType, iv)
+			if err != nil {
+				return fmt.Errorf("verify %s %s: %w", tg.assetType, iv, err)
+			}
+			log.Printf("[verify] %s %s: %d series with problems", tg.assetType, iv, len(results))
+			for _, r := range results {
+				problems++
+				switch {
+				case r.First.IsZero():
+					fmt.Printf("%s: checkpoint %s but no data in R2\n", r.Series, r.Checkpoint.Format("2006-01-02"))
+				default:
+					fmt.Printf("%s: data %s..%s, %d missing day(s)%s%s\n",
+						r.Series, r.First.Format("2006-01-02"), r.Checkpoint.Format("2006-01-02"),
+						len(r.Missing), formatDays(r.Missing), lateStartNote(r.LateStart))
+				}
+			}
+		}
 	}
+	if problems > 0 {
+		return fmt.Errorf("%d series with problems — repair with: backfill --type <type> --interval <interval> --from-start", problems)
+	}
+	return nil
+}
 
-	log.Println("Backfill complete.")
+func formatDays(days []time.Time) string {
+	if len(days) == 0 {
+		return ""
+	}
+	const show = 5
+	s := " ["
+	for i, d := range days {
+		if i == show {
+			s += fmt.Sprintf(" …+%d", len(days)-show)
+			break
+		}
+		if i > 0 {
+			s += " "
+		}
+		s += d.Format("2006-01-02")
+	}
+	return s + "]"
+}
+
+func lateStartNote(late bool) string {
+	if late {
+		return "; history starts later than other series (never backfilled, or listed later)"
+	}
+	return ""
+}
+
+func backfillFromFor(cfg *config.Config, assetType string) (map[string]string, error) {
+	switch assetType {
+	case "equity":
+		return cfg.Extraction.Equity.BackfillFrom, nil
+	case "futures":
+		return cfg.Extraction.Futures.BackfillFrom, nil
+	case "options":
+		return cfg.Extraction.Options.BackfillFrom, nil
+	case "":
+		return nil, fmt.Errorf("--type is required: equity, futures, or options")
+	}
+	return nil, fmt.Errorf("unknown --type %q: want equity, futures, or options", assetType)
 }
 
 func runTokenRefresh() {
-	apiKey := mustEnv("KITE_API_KEY")
-	apiSecret := mustEnv("KITE_API_SECRET")
-	userID := mustEnv("KITE_USER_ID")
-	password := mustEnv("KITE_PASSWORD")
-	totpSecret := mustEnv("KITE_TOTP_SECRET")
-
 	fmt.Println("Starting automated Kite login...")
 
-	accessToken, err := kiteprovider.AutoLogin(apiKey, apiSecret, userID, password, totpSecret)
+	accessToken, err := kiteprovider.AutoLogin(context.Background(), loginConfig(true))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "login failed: %v\n", err)
 		os.Exit(1)
@@ -199,22 +277,52 @@ func runTokenRefresh() {
 	fmt.Printf("  export KITE_ACCESS_TOKEN=%s\n", accessToken)
 }
 
-func buildAutoRefreshConfig() *extractor.AutoRefreshConfig {
-	userID := os.Getenv("KITE_USER_ID")
-	password := os.Getenv("KITE_PASSWORD")
-	totpSecret := os.Getenv("KITE_TOTP_SECRET")
-
-	if userID == "" || password == "" || totpSecret == "" {
+// buildRefresher returns an automated-login refresher when credentials are
+// configured, or nil to disable auto-refresh.
+func buildRefresher() extractor.Refresher {
+	if os.Getenv("KITE_USER_ID") == "" || os.Getenv("KITE_PASSWORD") == "" || os.Getenv("KITE_TOTP_SECRET") == "" {
 		return nil
 	}
-
-	return &extractor.AutoRefreshConfig{
-		APIKey:     mustEnv("KITE_API_KEY"),
-		APISecret:  mustEnv("KITE_API_SECRET"),
-		UserID:     userID,
-		Password:   password,
-		TOTPSecret: totpSecret,
+	lc := loginConfig(false)
+	return func(ctx context.Context) (string, error) {
+		return kiteprovider.AutoLogin(ctx, lc)
 	}
+}
+
+// loginConfig reads login settings from the environment. With required set,
+// missing credentials are fatal; otherwise only the API secret is.
+func loginConfig(required bool) kiteprovider.LoginConfig {
+	get := os.Getenv
+	if required {
+		get = mustEnv
+	}
+	return kiteprovider.LoginConfig{
+		APIKey:       mustEnv("KITE_API_KEY"),
+		APISecret:    mustEnv("KITE_API_SECRET"),
+		UserID:       get("KITE_USER_ID"),
+		Password:     get("KITE_PASSWORD"),
+		TOTPSecret:   get("KITE_TOTP_SECRET"),
+		APIBaseURI:   os.Getenv("KITE_API_BASE_URI"),   // test-only override
+		LoginBaseURI: os.Getenv("KITE_LOGIN_BASE_URI"), // test-only override
+	}
+}
+
+// lockDB takes an exclusive, non-blocking lock next to the SQLite file so two
+// writer processes never run against the same database and R2 data.
+func lockDB(sqlitePath string) (func(), error) {
+	path := sqlitePath + ".lock"
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another stock-data-extract process is using %s (stop the service first): %w", sqlitePath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func mustEnv(key string) string {

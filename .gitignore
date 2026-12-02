@@ -30,3 +30,4 @@ build/
 
 # Claude Code session data
 .claude/
+e2e/.build/

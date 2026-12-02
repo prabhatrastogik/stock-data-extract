@@ -20,6 +20,7 @@ import (
 type BlobStore interface {
 	Upload(ctx context.Context, key string, data []byte, contentType string) error
 	Download(ctx context.Context, key string) ([]byte, error)
+	List(ctx context.Context, prefix string) ([]string, error)
 }
 
 type Client struct {
@@ -27,8 +28,12 @@ type Client struct {
 	bucket string
 }
 
-func New(accountID, accessKeyID, secretKey, bucket string) *Client {
-	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
+// New returns a client for bucket. endpoint overrides the R2 URL derived from
+// accountID; it is empty in production and set to a MinIO URL in e2e tests.
+func New(accountID, accessKeyID, secretKey, bucket, endpoint string) *Client {
+	if endpoint == "" {
+		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
+	}
 
 	cfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
@@ -83,18 +88,21 @@ func (c *Client) Download(ctx context.Context, key string) ([]byte, error) {
 	return data, nil
 }
 
-// Exists checks whether a key exists without downloading the body.
-func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
-	_, err := c.s3.HeadObject(ctx, &s3.HeadObjectInput{
+// List returns every key under prefix.
+func (c *Client) List(ctx context.Context, prefix string) ([]string, error) {
+	var keys []string
+	p := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{
 		Bucket: aws.String(c.bucket),
-		Key:    aws.String(key),
+		Prefix: aws.String(prefix),
 	})
-	if err != nil {
-		var nf *types.NotFound
-		if errors.As(err, &nf) {
-			return false, nil
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("r2 list %s: %w", prefix, err)
 		}
-		return false, fmt.Errorf("r2 head %s: %w", key, err)
+		for _, obj := range page.Contents {
+			keys = append(keys, aws.ToString(obj.Key))
+		}
 	}
-	return true, nil
+	return keys, nil
 }

@@ -2,8 +2,17 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrAuth marks errors caused by an invalid or expired session. Callers may
+// refresh the session and retry. Match with errors.Is.
+var ErrAuth = errors.New("provider: session invalid or expired")
+
+// ErrBadRequest marks errors that will not succeed on retry for the same input
+// (e.g. an instrument the provider has no data for). Match with errors.Is.
+var ErrBadRequest = errors.New("provider: bad request")
 
 // Candle is the canonical OHLC type used throughout the system.
 type Candle struct {

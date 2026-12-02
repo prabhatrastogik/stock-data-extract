@@ -1,52 +1,52 @@
 #!/usr/bin/env bash
+# Local development wrapper: builds, restores SQLite from R2, replicates while
+# the command runs. Usage: ./run-local.sh [run|incremental|backfill|verify|token-refresh] [flags]
 set -euo pipefail
+
+cd "$(dirname "$0")"
 
 # Load .env if present
 if [ -f .env ]; then
   set -a
-  # shellcheck source=.env
+  # shellcheck source=/dev/null
   source .env
   set +a
 fi
 
 : "${SQLITE_PATH:=./data/stock.db}"
 : "${LITESTREAM_BACKUP_PATH:=sqlite-backup/stock.db}"
+# litestream.yml and the binary read these from the environment.
+export SQLITE_PATH LITESTREAM_BACKUP_PATH
 
 CMD="${1:-run}"
+[ $# -gt 0 ] && shift
 
-# token-refresh needs no DB or R2 — run directly
-if [ "$CMD" = "token-refresh" ]; then
-  go build -o stock-data-extract ./cmd/
-  exec ./stock-data-extract token-refresh
-fi
-
-# Build
 echo "[build] compiling..."
 go build -o stock-data-extract ./cmd/
 
-# Create data directory
+# token-refresh needs no DB or R2
+if [ "$CMD" = "token-refresh" ]; then
+  exec ./stock-data-extract token-refresh
+fi
+
 mkdir -p "$(dirname "$SQLITE_PATH")"
 
 if ! command -v litestream &>/dev/null; then
-  echo "[warn] litestream not found — SQLite will NOT be backed up to R2"
-  echo "       Install (Apple Silicon): curl -L https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-darwin-arm64.zip -o /tmp/ls.zip && unzip /tmp/ls.zip -d /tmp/ && sudo mv /tmp/litestream /usr/local/bin/"
-  echo "       Install (Intel Mac):     curl -L https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-darwin-amd64.zip -o /tmp/ls.zip && unzip /tmp/ls.zip -d /tmp/ && sudo mv /tmp/litestream /usr/local/bin/"
-  echo "       See run-local.md for full instructions."
-  exec ./stock-data-extract "$@"
+  echo "[warn] litestream not found — SQLite will NOT be backed up to R2 (see run-local.md)"
+  exec ./stock-data-extract "$CMD" "$@"
 fi
 
-# Restore latest DB from R2 (source of truth) before every run.
-# Delete local file first so litestream restore doesn't refuse to overwrite it.
+# Restore the latest DB from R2 before every run: the replica is the source of
+# truth for a laptop. Never run this while the production service is using the
+# same R2 bucket and LITESTREAM_BACKUP_PATH.
 echo "[litestream] restoring from R2 (if backup exists)..."
 rm -f "$SQLITE_PATH" "${SQLITE_PATH}-shm" "${SQLITE_PATH}-wal"
 litestream restore -if-replica-exists -config litestream.yml "$SQLITE_PATH"
 
-# Start litestream replication in background
 echo "[litestream] starting continuous replication to R2..."
 litestream replicate -config litestream.yml &
 LITESTREAM_PID=$!
 
-# Kill litestream when the main process exits (any reason)
 cleanup() {
   echo "[litestream] shutting down replication..."
   kill "$LITESTREAM_PID" 2>/dev/null || true
@@ -54,5 +54,5 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "[run] ./stock-data-extract $*"
-./stock-data-extract "$@"
+echo "[run] ./stock-data-extract $CMD $*"
+./stock-data-extract "$CMD" "$@"

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -11,8 +12,13 @@ type Config struct {
 	Extraction ExtractionConfig `yaml:"extraction"`
 	Kite       KiteConfig       `yaml:"kite"`
 	Cron       CronConfig       `yaml:"cron"`
-	SQLitePath string           // populated from SQLITE_PATH env var
-	R2Bucket   string           // populated from R2_BUCKET env var
+
+	// InstrumentsRetentionDays is how many days of instrument snapshots to keep
+	// in SQLite. R2 keeps every daily snapshot regardless. Default 365.
+	InstrumentsRetentionDays int `yaml:"instruments_retention_days"`
+
+	SQLitePath string // populated from SQLITE_PATH env var
+	R2Bucket   string // populated from R2_BUCKET env var
 }
 
 type ExtractionConfig struct {
@@ -47,6 +53,52 @@ type KiteConfig struct {
 type CronConfig struct {
 	Schedule         string `yaml:"schedule"`
 	BackfillSchedule string `yaml:"backfill_schedule"`
+	// Timezone the schedules are written in, e.g. "Asia/Kolkata". Defaults to
+	// UTC so older configs keep their meaning.
+	Timezone string `yaml:"timezone"`
+}
+
+// AllExchanges returns the unique exchanges across all asset types, in config order.
+func (c *Config) AllExchanges() []string {
+	seen := make(map[string]bool)
+	var out []string
+	ext := c.Extraction
+	for _, list := range [][]string{ext.Equity.Exchanges, ext.Futures.Exchanges, ext.Options.Exchanges} {
+		for _, ex := range list {
+			if !seen[ex] {
+				seen[ex] = true
+				out = append(out, ex)
+			}
+		}
+	}
+	return out
+}
+
+// Location returns the timezone the cron schedules are interpreted in.
+func (c CronConfig) Location() (*time.Location, error) {
+	if c.Timezone == "" {
+		return time.UTC, nil
+	}
+	return time.LoadLocation(c.Timezone)
+}
+
+// validIntervals are the intervals the extractors know how to partition.
+var validIntervals = map[string]bool{"day": true, "15min": true}
+
+func validateAsset(name string, intervals []string, backfillFrom map[string]string) error {
+	for _, iv := range intervals {
+		if !validIntervals[iv] {
+			return fmt.Errorf("extraction.%s.intervals: unsupported interval %q (want day or 15min)", name, iv)
+		}
+		from, ok := backfillFrom[iv]
+		if !ok {
+			return fmt.Errorf("extraction.%s.backfill_from.%s is required", name, iv)
+		}
+		if _, err := time.Parse("2006-01-02", from); err != nil {
+			return fmt.Errorf("extraction.%s.backfill_from.%s: %w", name, iv, err)
+		}
+	}
+	return nil
 }
 
 func Load(path string) (*Config, error) {
@@ -94,6 +146,22 @@ func Load(path string) (*Config, error) {
 	}
 	if len(cfg.Extraction.Options.Intervals) == 0 {
 		return nil, fmt.Errorf("extraction.options.intervals must not be empty")
+	}
+
+	if err := validateAsset("equity", cfg.Extraction.Equity.Intervals, cfg.Extraction.Equity.BackfillFrom); err != nil {
+		return nil, err
+	}
+	if err := validateAsset("futures", cfg.Extraction.Futures.Intervals, cfg.Extraction.Futures.BackfillFrom); err != nil {
+		return nil, err
+	}
+	if err := validateAsset("options", cfg.Extraction.Options.Intervals, cfg.Extraction.Options.BackfillFrom); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.Cron.Location(); err != nil {
+		return nil, fmt.Errorf("cron.timezone: %w", err)
+	}
+	if cfg.InstrumentsRetentionDays == 0 {
+		cfg.InstrumentsRetentionDays = 365
 	}
 
 	return &cfg, nil

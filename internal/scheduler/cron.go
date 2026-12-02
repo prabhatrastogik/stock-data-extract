@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -17,15 +18,24 @@ type Scheduler struct {
 	backfiller  *extractor.Backfiller
 	cfg         *config.Config
 	cancel      context.CancelFunc
+	now         func() time.Time
+
+	// runMu serialises the two jobs: both read-modify-write the same Parquet
+	// files, so running them concurrently could lose rows.
+	runMu sync.Mutex
 }
 
-func New(inc *extractor.IncrementalExtractor, bf *extractor.Backfiller, cfg *config.Config) *Scheduler {
-	return &Scheduler{
-		cron:        cron.New(),
-		incremental: inc,
-		backfiller:  bf,
-		cfg:         cfg,
+func New(inc *extractor.IncrementalExtractor, bf *extractor.Backfiller, cfg *config.Config) (*Scheduler, error) {
+	loc, err := cfg.Cron.Location()
+	if err != nil {
+		return nil, err
 	}
+	c := cron.New(
+		cron.WithLocation(loc),
+		// A job still running at its next tick is skipped rather than overlapped.
+		cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger)),
+	)
+	return &Scheduler{cron: c, incremental: inc, backfiller: bf, cfg: cfg, now: time.Now}, nil
 }
 
 func (s *Scheduler) Start() error {
@@ -46,16 +56,19 @@ func (s *Scheduler) Start() error {
 	return nil
 }
 
+// Stop cancels any running job and waits for it to return. Jobs stop at the
+// next API call; progress up to the last completed chunk is checkpointed.
 func (s *Scheduler) Stop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	// cron.Stop() stops scheduling new jobs and returns a context that resolves
-	// once all currently running jobs have returned.
 	<-s.cron.Stop().Done()
 }
 
 func (s *Scheduler) runIncremental(ctx context.Context) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
 	log.Println("[scheduler] starting incremental extraction")
 	if err := s.incremental.Run(ctx); err != nil {
 		log.Printf("[scheduler] incremental failed: %v", err)
@@ -65,9 +78,11 @@ func (s *Scheduler) runIncremental(ctx context.Context) {
 }
 
 func (s *Scheduler) runWeeklyBackfill(ctx context.Context) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
 	log.Println("[scheduler] starting weekly catch-up backfill")
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	end := extractor.LastTradingDay(today)
+	end := extractor.LastTradingDay(extractor.MarketDate(s.now()))
 
 	cfg := s.cfg.Extraction
 	type job struct {
@@ -88,15 +103,8 @@ func (s *Scheduler) runWeeklyBackfill(ctx context.Context) {
 
 	for _, j := range jobs {
 		for _, interval := range j.intervals {
-			startStr, ok := j.startDates[interval]
-			if !ok {
-				continue
-			}
-			start, err := time.Parse("2006-01-02", startStr)
-			if err != nil {
-				log.Printf("[scheduler] backfill: bad start date %q: %v", startStr, err)
-				continue
-			}
+			// config.Load validates that every interval has a parseable start date.
+			start, _ := time.Parse("2006-01-02", j.startDates[interval])
 			bcfg := extractor.BackfillConfig{
 				Type:      j.assetType,
 				Interval:  interval,
@@ -106,6 +114,9 @@ func (s *Scheduler) runWeeklyBackfill(ctx context.Context) {
 			log.Printf("[scheduler] backfill: type=%s interval=%s", j.assetType, interval)
 			if err := s.backfiller.Run(ctx, bcfg); err != nil {
 				log.Printf("[scheduler] backfill %s/%s failed: %v", j.assetType, interval, err)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}

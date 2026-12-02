@@ -76,3 +76,34 @@ func (d *DB) SetOptionsLastDate(underlying, interval string, date time.Time) err
 	}
 	return nil
 }
+
+// LastDates returns every checkpoint for exchange and interval, keyed by symbol.
+func (d *DB) LastDates(exchange, interval string) (map[string]time.Time, error) {
+	return d.scanDates(`SELECT symbol, last_date FROM extraction_state WHERE exchange=? AND interval=?`, exchange, interval)
+}
+
+// OptionsLastDates returns every options checkpoint for interval, keyed by underlying.
+func (d *DB) OptionsLastDates(interval string) (map[string]time.Time, error) {
+	return d.scanDates(`SELECT underlying, last_date FROM options_extraction_state WHERE interval=?`, interval)
+}
+
+func (d *DB) scanDates(query string, args ...interface{}) (map[string]time.Time, error) {
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list checkpoints: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]time.Time)
+	for rows.Next() {
+		var k, s string
+		if err := rows.Scan(&k, &s); err != nil {
+			return nil, err
+		}
+		t, err := time.Parse(dateFmt, s)
+		if err != nil {
+			return nil, fmt.Errorf("parse checkpoint %q for %s: %w", s, k, err)
+		}
+		out[k] = t
+	}
+	return out, rows.Err()
+}

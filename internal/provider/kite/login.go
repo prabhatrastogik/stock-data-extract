@@ -15,6 +15,20 @@ import (
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
 )
 
+// LoginConfig holds what AutoLogin needs to obtain a session.
+type LoginConfig struct {
+	APIKey     string
+	APISecret  string
+	UserID     string
+	Password   string
+	TOTPSecret string
+
+	// Optional overrides, used by end-to-end tests to point at a fake Kite.
+	// Empty means the real Kite endpoints.
+	APIBaseURI   string // e.g. https://api.kite.trade
+	LoginBaseURI string // e.g. https://kite.zerodha.com
+}
+
 // AutoLogin performs the full Kite browser login flow and returns a fresh access token.
 // Requires TOTP secret (the base32 secret from the 2FA authenticator setup page).
 //
@@ -23,9 +37,16 @@ import (
 //
 // NOTE: CSS selectors below target the Kite login page as of mid-2024.
 // If login breaks, inspect https://kite.zerodha.com in a browser and update selectors.
-func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, error) {
-	kc := kiteconnect.New(apiKey)
+func AutoLogin(parent context.Context, cfg LoginConfig) (string, error) {
+	kc := kiteconnect.New(cfg.APIKey)
+	if cfg.APIBaseURI != "" {
+		kc.SetBaseURI(cfg.APIBaseURI)
+	}
 	loginURL := kc.GetLoginURL()
+	if cfg.LoginBaseURI != "" {
+		loginURL = cfg.LoginBaseURI + loginURL[strings.Index(loginURL, "/connect/login"):]
+	}
+	userID, password, totpSecret := cfg.UserID, cfg.Password, cfg.TOTPSecret
 
 	debug := os.Getenv("KITE_LOGIN_DEBUG") == "1"
 
@@ -53,11 +74,18 @@ func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, 
 		allocOpts = append(allocOpts, chromedp.ExecPath(p))
 	}
 
-	allocCtx, cancelAlloc := chromedp.NewExecAllocator(context.Background(), allocOpts...)
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(parent, allocOpts...)
 	defer cancelAlloc()
 
-	// browserCtx is kept separate from the timeout so we can screenshot after expiry.
+	// browserCtx is kept separate from the timeout so the login tab can still be
+	// screenshotted after the timeout expires. The browser is started on
+	// browserCtx (the first Run binds it to that context); starting it on the
+	// timeout context would close it when the timeout fires.
 	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
+	defer cancelBrowser()
+	if err := chromedp.Run(browserCtx); err != nil {
+		return "", fmt.Errorf("start browser: %w", err)
+	}
 	ctx, cancelTimeout := context.WithTimeout(browserCtx, 90*time.Second)
 
 	// Capture the redirect URL via a network request event.
@@ -117,7 +145,11 @@ func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, 
 			// If within 4 s of the 30-second TOTP window boundary, wait for the next window.
 			if remaining := 30 - (time.Now().Unix() % 30); remaining <= 4 {
 				log.Printf("[login] waiting %ds for TOTP window boundary", remaining+1)
-				time.Sleep(time.Duration(remaining+1) * time.Second)
+				select {
+				case <-time.After(time.Duration(remaining+1) * time.Second):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 			code, err := totp.GenerateCode(totpSecret, time.Now())
 			if err != nil {
@@ -154,9 +186,8 @@ func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, 
 	)
 	cancelTimeout()
 	if err != nil {
-		// browserCtx may already be dead after timeout; open a fresh tab from allocCtx.
-		saveScreenshot(allocCtx)
-		cancelBrowser()
+		// Only the timeout context has ended; browserCtx still holds the login tab.
+		saveScreenshot(browserCtx)
 		return "", fmt.Errorf("browser login: %w", err)
 	}
 	cancelBrowser()
@@ -166,7 +197,7 @@ func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, 
 		return "", err
 	}
 
-	session, err := kc.GenerateSession(requestToken, apiSecret)
+	session, err := kc.GenerateSession(requestToken, cfg.APISecret)
 	if err != nil {
 		return "", fmt.Errorf("generate session: %w", err)
 	}
@@ -174,14 +205,16 @@ func AutoLogin(apiKey, apiSecret, userID, password, totpSecret string) (string, 
 	return session.AccessToken, nil
 }
 
-// saveScreenshot captures the current browser state to /tmp/kite-login-debug.png.
-// Pass allocCtx (the exec allocator context) — browserCtx may already be dead after a timeout.
-// A fresh browser tab is opened for the capture and immediately closed.
-func saveScreenshot(allocCtx context.Context) {
-	freshCtx, cancelBrowser := chromedp.NewContext(allocCtx)
-	defer cancelBrowser()
-	ctx, cancel := context.WithTimeout(freshCtx, 10*time.Second)
+// saveScreenshot captures the login tab to /tmp/kite-login-debug.png and logs
+// its URL, showing where the login stopped. Pass the browser context (not the
+// expired timeout context) so the capture runs against the same tab.
+func saveScreenshot(browserCtx context.Context) {
+	ctx, cancel := context.WithTimeout(browserCtx, 10*time.Second)
 	defer cancel()
+	var where string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(`location.href + " (title: " + document.title + ")"`, &where)); err == nil {
+		log.Printf("[login] stopped at %s", where)
+	}
 	var buf []byte
 	if err := chromedp.Run(ctx, chromedp.CaptureScreenshot(&buf)); err != nil {
 		log.Printf("[login] could not capture screenshot: %v", err)

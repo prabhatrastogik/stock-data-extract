@@ -2,6 +2,8 @@
 
 `run-local.sh` is a convenience wrapper for running `stock-data-extract` locally. It handles building the binary, loading environment variables from `.env`, syncing SQLite with R2 via Litestream, and clean shutdown.
 
+> **Use a separate R2 bucket (or at least a different `LITESTREAM_BACKUP_PATH`) for local runs.** Production runs on the VPS. Two machines replicating SQLite to the same backup path corrupt the replica, and both would write the same Parquet files. The process lock only protects a single machine.
+
 ---
 
 ## Prerequisites
@@ -65,19 +67,23 @@ What happens:
 4. Runs the scheduler
 5. On Ctrl-C: kills Litestream cleanly before exiting
 
-Requires `cron.schedule` to be set in `config.yaml`. Example schedules:
+Requires `cron.schedule` to be set in `config.yaml`. Schedules are read in `cron.timezone` (`Asia/Kolkata` in the shipped config; UTC if unset), whatever your machine's timezone is. Example schedules:
 
-| Schedule | Meaning |
+| Schedule | Meaning (with `timezone: Asia/Kolkata`) |
 |---|---|
-| `"30 2 * * 2-6"` | 8:00 AM IST, Tue–Sat (default) |
-| `"0 9 * * 1-5"` | 9:00 AM local time, Mon–Fri |
+| `"0 8 * * 2-6"` | 8:00 AM IST, Tue–Sat (default) |
+| `"0 10 * * 6"` | 10:00 AM IST, Saturday (default catch-up backfill) |
 | `"* * * * *"` | Every minute (for testing) |
 
 ---
 
 ### `incremental`
 
-Runs a single incremental pass immediately — same logic as the cron job. Fetches today's instruments snapshot, then extracts yesterday's candles for all non-disabled asset types. Exits when complete.
+Runs a single incremental pass immediately, with the same logic as the cron job. It fetches today's instrument snapshot, then for every series of each non-disabled asset type:
+- with a checkpoint: fetches every day from the checkpoint up to the last trading day, so it catches up after downtime;
+- without a checkpoint (never backfilled): fetches only the last trading day and leaves the checkpoint for `backfill` to create.
+
+Exits non-zero if any series could not be completed. Those series are retried on the next run.
 
 ```sh
 ./run-local.sh incremental
@@ -92,15 +98,17 @@ Use this to trigger a sync on demand without waiting for the cron schedule, or t
 Runs a one-off historical backfill for a given asset type and interval. Exits when complete.
 
 ```sh
-./run-local.sh backfill --type <type> --interval <interval>
+./run-local.sh backfill --type <type> --interval <interval> [--from-start]
 ```
+
+`--from-start` ignores existing checkpoints and re-fetches from `backfill_from`. Use it to repair series that `verify` reports as damaged; writes are idempotent.
 
 **`--type`** (required)
 
 | Value | Description |
 |---|---|
-| `equity` | NSE equity stocks — F&O universe + configured indices (~213 symbols with default config) |
-| `futures` | All active NFO futures contracts |
+| `equity` | NSE equity stocks: F&O universe + configured indices (~183 symbols with the default config) |
+| `futures` | NFO futures contracts listed in the latest instrument snapshot |
 | `options` | Index and stock options for configured underlyings |
 
 > The `disabled` flag in `config.yaml` has **no effect** on manual `backfill` commands. It only controls the scheduled incremental run and the Saturday catch-up backfill.
@@ -118,7 +126,7 @@ Start dates are read from `config.yaml` under `extraction.<type>.backfill_from.<
 
 | Field | Default | Effect |
 |---|---|---|
-| `fno_only: true` | `false` | Restrict extraction to NSE stocks with active F&O contracts (~211 symbols instead of ~2000). Cross-references NSE EQ `tradingsymbol` against NFO FUT `name` field using the stored instruments snapshot. |
+| `fno_only: true` | `false` | Restrict extraction to NSE stocks with active F&O contracts (~180 symbols instead of ~2000). Cross-references NSE EQ `tradingsymbol` against NFO FUT `name` field using the stored instruments snapshot. |
 | `include_indices: true` | `false` | Also extract NSE index instruments. Kite stores these with `instrument_type="EQ"` and `segment="INDICES"` — not `instrument_type="INDICES"`. |
 | `indices: ["NIFTY 50", "NIFTY BANK"]` | `[]` (all) | When `include_indices: true`, restrict to this specific list of indices. Accepts both `"NIFTY 50"` and `"NIFTY-50"` forms. Leave empty or omit to fetch all index instruments. |
 | `disabled: true` | `false` | Skip this asset type in the scheduled incremental run and Saturday catch-up backfill. Manual `backfill` commands are unaffected. |
@@ -126,7 +134,7 @@ Start dates are read from `config.yaml` under `extraction.<type>.backfill_from.<
 **Examples:**
 
 ```sh
-# Equity daily from 2004 (longest — takes many hours for ~2000 symbols)
+# Equity daily from 2004 (~25 min for the F&O universe at 3 req/s; hours with fno_only: false)
 ./run-local.sh backfill --type equity --interval day
 
 # Equity 15-min from 2020
@@ -139,7 +147,20 @@ Start dates are read from `config.yaml` under `extraction.<type>.backfill_from.<
 ./run-local.sh backfill --type options --interval day
 ```
 
-Backfill is **resumable** — kill it at any time and rerun the same command. SQLite tracks the checkpoint per symbol.
+Backfill is **resumable**: kill it at any time and rerun the same command. SQLite tracks the checkpoint per series. A checkpoint only advances once every day up to it has been written, and a failed chunk stops that series, so nothing is skipped.
+
+---
+
+### `verify`
+
+Read-only health check. For each checkpointed series it reads the series' files in R2. It reports trading days missing below the checkpoint ("trading day" = any day another series of the same type has data). It also reports series whose history starts later than the others (never backfilled, or listed later).
+
+```sh
+./run-local.sh verify                          # all configured types and intervals
+./run-local.sh verify --type equity --interval 15min
+```
+
+Exits 0 when clean. Exits 1 with one line per problem otherwise; repair with `backfill ... --from-start`. `verify` does not take the process lock, so it can run alongside the scheduler.
 
 ---
 
@@ -158,7 +179,7 @@ On success, prints:
 export KITE_ACCESS_TOKEN=<token>
 ```
 
-Add that line to your `.env` (or just set the three auto-refresh env vars — the scheduler will refresh the token automatically on each run).
+Add that line to your `.env`, or just set the three auto-refresh env vars: every command validates the token at startup and logs in again when it is invalid, and it also does so mid-run if the token expires during a long job.
 
 **Debug mode** — opens a visible Chrome window so you can watch the login flow:
 
@@ -183,7 +204,7 @@ All variables are loaded from `.env` in the current directory. The table below c
 
 ### Kite auto-refresh (recommended)
 
-If all three are set, the binary automatically refreshes the access token at startup of each incremental run **and** each backfill. `KITE_ACCESS_TOKEN` becomes optional.
+If all three are set, the binary refreshes the access token automatically: at the start of each incremental run and backfill, and whenever Kite rejects the token mid-run. `KITE_ACCESS_TOKEN` becomes optional.
 
 > **Do not run multiple `./run-local.sh backfill` terminals in parallel.** Each invocation starts its own Litestream replication process writing to the same R2 path — multiple concurrent writers corrupt the backup. Run equity, futures, and options backfills sequentially.
 
@@ -222,11 +243,21 @@ If all three are set, the binary automatically refreshes the access token at sta
 | `CONFIG_PATH` | `./config.yaml` | Path to `config.yaml`. Defaults to `config.yaml` in the current directory. |
 | `KITE_LOGIN_DEBUG` | `1` | Set to `1` to open a visible Chrome window during `token-refresh`. |
 
+### Test-only overrides
+
+Used by the end-to-end tests to point the binary at the fake Kite server and a local S3 store. Leave unset otherwise.
+
+| Variable | Purpose |
+|---|---|
+| `KITE_API_BASE_URI` | Kite API base URL (default `https://api.kite.trade`) |
+| `KITE_LOGIN_BASE_URI` | Kite login page base URL (default `https://kite.zerodha.com`) |
+| `R2_ENDPOINT` | S3 endpoint (default `https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com`) |
+
 ---
 
 ## Startup sequence
 
-For `run`, `incremental`, and `backfill`:
+For `run`, `incremental`, `backfill` and `verify`:
 
 ```
 [build]       go build ./cmd/
@@ -249,6 +280,26 @@ For `token-refresh`:
 ## Litestream behaviour
 
 - **Restore**: runs on every invocation, unconditionally. R2 is the source of truth — even if a local SQLite file exists, it is replaced with the latest R2 backup. This ensures you always start from the canonical state regardless of which machine last ran.
-- **Replication**: syncs WAL changes to R2 every 60 seconds (`sync-interval: 1m` in `litestream.yml`). Up to 60 seconds of work can be lost if the process crashes without a clean shutdown.
+- **Replication**: syncs WAL changes to R2 every 20 minutes (`sync-interval: 20m` in `litestream.yml`) and on clean shutdown. A crash can lose up to 20 minutes of checkpoint updates; the affected chunks are fetched again on the next run.
+- **Production differs**: `start.sh` on the VPS restores only when the local DB is missing, because the persistent disk is the newest copy there. `run-local.sh` always restores, because a laptop's copy is assumed stale.
 - **Cleanup**: `trap cleanup EXIT INT TERM` ensures Litestream is killed when the script exits for any reason (Ctrl-C, `kill`, normal exit).
 - **Missing litestream**: if `litestream` is not in PATH, the script prints a warning and runs the binary directly with no R2 sync.
+
+---
+
+## Testing
+
+```sh
+go test ./...                       # unit + regression tests (no network)
+
+# Go end-to-end suite: real Kite client, S3 client and Chrome login against a
+# fake Kite server and a local S3 store (SeaweedFS in Docker).
+docker run -d --name sde-s3 -p 18333:8333 chrislusf/seaweedfs:latest server -s3 -dir=/data -volume.max=100
+E2E_S3_ENDPOINT=http://127.0.0.1:18333 go test -tags e2e ./internal/e2e/ -v
+
+# Release check: the linux/amd64 binary, start.sh, Litestream and Chromium
+# in an x86-64 Debian container.
+./e2e/run-linux.sh
+```
+
+CI runs all three on every push (`.github/workflows/ci.yml`).

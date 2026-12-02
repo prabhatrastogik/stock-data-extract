@@ -27,25 +27,19 @@ type DB struct {
 }
 
 func Open(path string) (*DB, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
-	}
-
-	// wal_autocheckpoint=0: disable SQLite's built-in auto-checkpoint so Litestream
+	// PRAGMAs go in the DSN so every pooled connection gets them, not just the first.
+	// wal_autocheckpoint(0): disable SQLite's built-in auto-checkpoint so Litestream
 	// can manage checkpointing itself. Without this, SQLite can move WAL frames to
 	// the main DB mid-snapshot, producing non-sequential page numbers in the R2 backup.
 	// busy_timeout: prevents lock errors when Litestream holds a read lock during snapshot.
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA wal_autocheckpoint=0",
-		"PRAGMA busy_timeout=5000",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("%s: %w", pragma, err)
-		}
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
+	// Single writer process; one connection serialises access and keeps
+	// ":memory:" databases (used in tests) from splitting across connections.
+	db.SetMaxOpenConns(1)
 
 	store := &DB{db: db}
 	if err := store.runMigrations(); err != nil {

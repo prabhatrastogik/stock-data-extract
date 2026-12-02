@@ -25,14 +25,19 @@ R2 bucket
 
 ## Timestamps
 
-**All timestamps are UTC, stored as microseconds since the Unix epoch (`int64`).**
+**All timestamps are stored as microseconds since the Unix epoch (`int64`), i.e. absolute instants.**
 
-Kite Connect returns candle times in IST (UTC+5:30). The pipeline stores them as-is after converting to `time.Time` via the Go Kite client, which normalises to UTC internally.
+Kite Connect returns candle times in IST (UTC+5:30), and the stored value is that exact instant.
 
-- Daily candle timestamp: `YYYY-MM-DDT00:00:00Z` (midnight UTC = 5:30 AM IST of that trading day)
-- 15-min candle timestamp: start of the 15-minute bar in UTC
+- Daily candle: **midnight IST** of the trading day. In UTC that is **18:30 on the previous calendar day**. For example, the candle for 2024-07-04 is stored as `2024-07-03T18:30:00Z`.
+- 15-min candle: start of the bar, from 09:15 to 15:15 IST (25 bars per full session).
 
-To reconstruct IST: add 5 hours 30 minutes, or use `Asia/Kolkata` locale.
+**Always convert to `Asia/Kolkata` before taking the date.** Truncating a daily timestamp to a UTC date gives the previous day:
+
+```python
+df["ts"] = pd.to_datetime(df["timestamp"], unit="us", utc=True).dt.tz_convert("Asia/Kolkata")
+df["date"] = df["ts"].dt.date
+```
 
 ---
 
@@ -43,13 +48,14 @@ To reconstruct IST: add 5 hours 30 minutes, or use `Asia/Kolkata` locale.
 | Config field | Value |
 |---|---|
 | `fno_only: true` | Only NSE stocks with active F&O contracts on NFO (~180 symbols) |
-| `include_indices: true` | Also includes NSE index instruments (NIFTY 50, NIFTY BANK, etc.) |
+| `include_indices: true` | Also includes NSE index instruments |
+| `indices` | Restricts indices to this list: NIFTY 50, NIFTY BANK, INDIA VIX |
 | Daily backfill from | 2004-01-01 |
 | 15-min backfill from | 2020-01-01 |
 
-With both flags set (current default) the equity universe is approximately:
-- ~180 F&O-eligible stocks (RELIANCE, TCS, HDFCBANK, ETERNAL, …)
-- ~10–15 NSE index instruments (NIFTY 50, NIFTY BANK, NIFTY NEXT 50, INDIA VIX, …)
+With the current `config.yaml` the equity universe is:
+- ~180 F&O-eligible stocks (RELIANCE, TCS, HDFCBANK, ETERNAL, …): NSE EQ symbols that are the underlying (`name`) of an NFO futures contract in the latest snapshot
+- 3 NSE indices: NIFTY 50, NIFTY BANK, INDIA VIX (stored as `NIFTY-50`, `NIFTY-BANK`, `INDIA-VIX`)
 
 Set `fno_only: false` to extract all ~2000 NSE EQ symbols.
 
@@ -77,7 +83,7 @@ NSE/EQ/NIFTY-50/15min/2024-01.parquet
 
 | Column | Type | Unit / Notes |
 |---|---|---|
-| `timestamp` | `int64` | Microseconds since Unix epoch, UTC |
+| `timestamp` | `int64` | Microseconds since Unix epoch (see [Timestamps](#timestamps)) |
 | `open` | `float64` | INR |
 | `high` | `float64` | INR |
 | `low` | `float64` | INR |
@@ -98,8 +104,10 @@ Within each file, rows are deduplicated on `timestamp` (latest write wins) and s
 | Config field | Value |
 |---|---|
 | Exchange | NFO |
-| Universe | All active futures contracts in the Kite instrument snapshot at run time |
-| Daily backfill from | 2004-01-01 |
+| Universe | All futures contracts listed in the latest Kite instrument snapshot |
+| Daily backfill from | 2026-01-01 |
+
+Kite only serves data for contracts that are currently listed. Expired contracts stay in R2 with whatever was collected while they were listed.
 
 Futures contracts are identified by `instrument_type = "FUT"` in the Kite instrument dump. This includes both index futures (NIFTY, BANKNIFTY, …) and stock futures (RELIANCE, TCS, …). Each contract (e.g., RELIANCE24JULFUT, RELIANCE24AUGFUT) is stored as a **separate symbol**.
 
@@ -127,7 +135,7 @@ Same schema as equity (above). For futures, `oi` is **populated** and represents
 
 | Column | Type | Unit / Notes |
 |---|---|---|
-| `timestamp` | `int64` | Microseconds since Unix epoch, UTC |
+| `timestamp` | `int64` | Microseconds since Unix epoch (see [Timestamps](#timestamps)) |
 | `open` | `float64` | INR |
 | `high` | `float64` | INR |
 | `low` | `float64` | INR |
@@ -149,10 +157,14 @@ Options data is organised **by underlying**, not by individual contract. All str
 
 | Config field | Value |
 |---|---|
-| Underlyings | NIFTY, BANKNIFTY, MIDCPNIFTY, FINNIFTY, RELIANCE, TCS, INFY, HDFCBANK, ICICIBANK, WIPRO |
-| Daily backfill from | 2008-01-01 |
+| Underlyings | NIFTY, BANKNIFTY, ETERNAL, ADANIENT, RELIANCE, TCS, INFY, HDFCBANK, ICICIBANK |
+| Daily backfill from | 2026-01-01 |
 
-Contracts are matched by `tradingsymbol` prefix: e.g., all tradingsymbols starting with `"NIFTY"` (CE and PE, all strikes, all expiries) are collected under the `NIFTY` underlying key.
+Contracts are matched on the Kite `name` field, which for NFO derivatives is exactly the underlying symbol. `NIFTY` collects every CE and PE whose `name` is `NIFTY`; NIFTYNXT50 contracts (whose tradingsymbols also start with "NIFTY") are not included.
+
+As with futures, only contracts listed at extraction time can be fetched. History starts from when a contract's data was first collected.
+
+> Data written before December 2026 matched by tradingsymbol prefix, so `NFO/OPT/NIFTY/` files from that period may contain NIFTYNXT50 rows (strikes far above NIFTY's range), unless the files were deleted and rebuilt (see vps-deploy.md, "Upgrading an existing deployment").
 
 ### R2 key pattern
 
@@ -171,7 +183,7 @@ NFO/OPT/RELIANCE/day/2024.parquet
 
 | Column | Type | Unit / Notes |
 |---|---|---|
-| `timestamp` | `int64` | Microseconds since Unix epoch, UTC |
+| `timestamp` | `int64` | Microseconds since Unix epoch (see [Timestamps](#timestamps)) |
 | `expiry` | `string` | `"YYYY-MM-DD"` — expiry date of this contract |
 | `strike` | `float64` | Strike price in INR |
 | `option_type` | `string` | `"CE"` (call) or `"PE"` (put) |
@@ -197,13 +209,13 @@ df = df[df["expiry"] == "2024-07-25"]
 
 ### Checkpoint granularity
 
-The extraction checkpoint for options tracks progress **per underlying per interval** (not per contract). If any contract fetch fails within a chunk, the checkpoint is not advanced and the chunk is re-fetched on the next run. Since Parquet writes are idempotent (dedup on write), re-fetching is safe.
+The extraction checkpoint for options tracks progress **per underlying per interval** (not per contract). A contract that fails with a transient error gets a second attempt within the run. If it still fails, the data for the other contracts is written but the checkpoint is not advanced, and the period is re-fetched on the next run. Contracts Kite rejects outright (HTTP 400) are skipped and do not block the checkpoint. Writes are idempotent (dedup on write), so re-fetching is safe.
 
 ---
 
 ## Dataset 4 — Instrument master snapshots
 
-A daily snapshot of the full Kite instrument universe is written each time the extractor runs. This is a **full overwrite** (not append-merge) — each file represents the complete instrument list as of that date.
+A snapshot of the instrument list for every configured exchange (NSE and NFO) is written on each incremental run, i.e. each trading morning. This is a **full overwrite** (not append-merge): each file is the complete list as of that date. Backfills do not write snapshots.
 
 ### R2 key pattern
 
@@ -224,7 +236,7 @@ instruments/snapshots/2024-07-04.parquet
 | `exchange_token` | `int64` | Exchange-level token (subset of instrument_token) |
 | `tradingsymbol` | `string` | Symbol as shown on the exchange |
 | `name` | `string` | For futures/options: underlying symbol (e.g. `"RELIANCE"`). For equity: company name or blank. **Do not use `name` to identify underlyings for equity instruments** — use `tradingsymbol`. |
-| `exchange` | `string` | `"NSE"`, `"NFO"`, `"BSE"`, `"BFO"`, `"MCX"`, … |
+| `exchange` | `string` | `"NSE"` or `"NFO"` (the configured exchanges) |
 | `instrument_type` | `string` | `"EQ"`, `"FUT"`, `"CE"`, `"PE"` (see note below) |
 | `segment` | `string` | `"NSE"`, `"NFO-FUT"`, `"NFO-OPT"`, `"INDICES"`, … |
 | `expiry` | `string` | `"YYYY-MM-DD"` for derivatives; `""` for equity and indices |
@@ -254,7 +266,7 @@ The SQLite file (`$SQLITE_PATH`, default `./data/stock.db`) is replicated to R2 
 
 #### `instruments`
 
-Mirrors the Parquet snapshot in queryable form. The latest snapshot is identified by `snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)`.
+Mirrors the Parquet snapshots in queryable form. Snapshots older than `instruments_retention_days` (default 365) are pruned after each incremental run; R2 keeps all of them. The latest snapshot is tracked per exchange: `snapshot_date = (SELECT MAX(snapshot_date) FROM instruments WHERE exchange = ?)`.
 
 ```sql
 CREATE TABLE instruments (
@@ -278,10 +290,11 @@ CREATE TABLE instruments (
 Indexes:
 - `(snapshot_date, exchange, instrument_type)` — fast lookup by exchange and type
 - `(snapshot_date, name)` — fast lookup of all contracts for a given underlying
+- `(exchange, snapshot_date)` — latest snapshot per exchange
 
 #### `extraction_state`
 
-Tracks the last successfully extracted date per symbol. Used to make backfill resumable.
+Tracks extraction progress per series. **Invariant:** every trading day from `backfill_from` up to `last_date` has been fetched and written. Every writer upholds it: a chunk that fails stops the series, and the incremental run only advances a checkpoint after fetching every day since it. A series that has never been backfilled has no row; the incremental run still stores yesterday's candles for it but leaves the checkpoint to the backfill. `stock-data-extract verify` checks the invariant against the data in R2.
 
 ```sql
 CREATE TABLE extraction_state (
@@ -316,9 +329,9 @@ CREATE TABLE options_extraction_state (
 |---|---|---|---|---|
 | NSE Equity | `NSE/EQ/` | `day` | 2004-01-01 | ~180 F&O stocks + NSE indices |
 | NSE Equity | `NSE/EQ/` | `15min` | 2020-01-01 | ~180 F&O stocks + NSE indices |
-| NFO Futures | `NFO/FUT/` | `day` | 2004-01-01 | All active NFO FUT contracts |
-| NFO Options | `NFO/OPT/` | `day` | 2008-01-01 | 10 configured underlyings |
-| Instrument snapshots | `instruments/snapshots/` | daily file | First run date | Full Kite universe |
+| NFO Futures | `NFO/FUT/` | `day` | 2026-01-01 | NFO FUT contracts listed at extraction time |
+| NFO Options | `NFO/OPT/` | `day` | 2026-01-01 | 9 configured underlyings, listed contracts |
+| Instrument snapshots | `instruments/snapshots/` | daily file | First run date | All NSE + NFO instruments |
 
 > Coverage starts from the backfill dates above but a symbol only has data from the date it started trading. Newly listed stocks and new contract series will have data from their listing date, not from the backfill start.
 
@@ -347,7 +360,7 @@ def read_parquet(key: str):
 
 # Equity daily for RELIANCE, full year 2024
 df = read_parquet("NSE/EQ/RELIANCE/day/2024.parquet")
-# Columns: timestamp (int64 µs UTC), open, high, low, close, volume, oi
+# Columns: timestamp (int64 µs since epoch), open, high, low, close, volume, oi
 
 # Convert timestamp to IST datetime
 import pandas as pd
@@ -410,9 +423,9 @@ def load_equity_range(symbol: str, interval: str, start: str, end: str):
         return pd.DataFrame()
 
     df = pd.concat(frames).drop_duplicates("timestamp").sort_values("timestamp")
-    # Trim to exact requested range (microseconds)
-    from_us = int(pd.Timestamp(start).timestamp() * 1e6)
-    to_us   = int(pd.Timestamp(end).replace(hour=23, minute=59, second=59).timestamp() * 1e6)
+    # Trim to the requested IST dates (daily candles sit at 00:00 IST = 18:30 UTC the day before)
+    from_us = int(pd.Timestamp(start, tz="Asia/Kolkata").timestamp() * 1e6)
+    to_us   = int(pd.Timestamp(end, tz="Asia/Kolkata").replace(hour=23, minute=59, second=59).timestamp() * 1e6)
     return df[(df["timestamp"] >= from_us) & (df["timestamp"] <= to_us)].reset_index(drop=True)
 ```
 
@@ -423,7 +436,7 @@ def load_equity_range(symbol: str, interval: str, start: str, end: str):
 ### Partitioning strategy
 
 - **Daily data → partitioned by year.** A single `2024.parquet` file contains every trading day of 2024 for one symbol. This keeps file count low while allowing efficient yearly loads.
-- **15-min data → partitioned by month.** Each `YYYY-MM.parquet` file has ~22 trading days × 26 bars = ~572 rows. Monthly partitioning stays within Kite's API chunk limit (60-day windows) and gives convenient monthly reload granularity.
+- **15-min data → partitioned by month.** Each `YYYY-MM.parquet` file has ~21 trading days × 25 bars ≈ 525 rows. Requests use 60-day chunks (`kite.chunk_days`), well inside Kite's 200-day limit for 15-minute data.
 
 ### Idempotent writes
 
@@ -431,7 +444,7 @@ Every append operation is a **read-modify-write**: the pipeline downloads the ex
 
 1. Re-running the pipeline over the same date range is safe — no duplicate rows.
 2. An interrupted write does not corrupt existing data (R2 upload is atomic).
-3. Backfill and incremental runs can safely write to the same files.
+3. Writers never overlap: the scheduler runs one job at a time, and a lock file stops a second process from starting against the same database. (Two writers merging into the same file at once could lose rows.)
 
 ### Futures: individual contracts, not continuous series
 

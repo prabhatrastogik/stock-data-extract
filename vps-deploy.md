@@ -1,6 +1,17 @@
-# VPS Deployment Guide
+# VPS Deployment Guide (AWS Lightsail)
 
-Deploy `stock-data-extract` on any Linux VPS (Ubuntu/Debian shown) without Docker. The binary is statically compiled with zero system dependencies — only Litestream and Chromium need to be installed on the host.
+Deploy `stock-data-extract` on an AWS Lightsail Linux instance under systemd. The binary is statically compiled (timezone data included); only Litestream and Chrome/Chromium need to be installed on the host.
+
+Supported Lightsail blueprints (OS only, x86-64):
+- **Ubuntu 24.04 / 22.04 LTS**: log in as `ubuntu`
+- **Debian 12**: log in as `admin`. This matches the e2e test container.
+
+The commands below use `ubuntu@`; on Debian use `admin@`. Both users have passwordless `sudo`.
+
+**Choosing the plan:**
+- **Network type: dual-stack (IPv4 + IPv6).** Do not pick an IPv6-only plan: GitHub release downloads (Litestream) do not work over IPv6.
+- **Memory: 1 GB or more.** Headless Chrome needs a few hundred MB during the daily login. On a 512 MB plan, add swap (Step 2).
+- **Region:** `ap-south-1` (Mumbai) is closest to Kite.
 
 ---
 
@@ -8,117 +19,135 @@ Deploy `stock-data-extract` on any Linux VPS (Ubuntu/Debian shown) without Docke
 
 ```
 /opt/stock-data-extract/
-├── stock-data-extract   ← compiled binary
+├── stock-data-extract   ← compiled binary (linux/amd64)
 ├── config.yaml
 ├── litestream.yml
-├── start.sh
+├── start.sh             ← systemd ExecStart; finds the files above relative to itself
+├── ops-env.sh           ← helper for running commands manually (Step 7)
 └── .env                 ← secrets (chmod 600)
 
 /data/
-└── stock.db             ← SQLite (replicated to R2 by Litestream)
+├── stock.db             ← SQLite (replicated to R2 by Litestream)
+└── stock.db.lock        ← held by whichever stock-data-extract process is running
 ```
 
-A dedicated `stock` user runs the service. systemd manages the process, auto-restarts on crash, and starts it on boot.
+A dedicated `stock` user runs the service. systemd starts it on boot and restarts it on crash.
+
+Only **one** `stock-data-extract` process can use the database at a time. A second one (for example a manual `backfill` while the service is running) exits immediately with `another stock-data-extract process is using /data/stock.db (stop the service first)`. `verify` is read-only and can run alongside the service.
+
+Lightsail's firewall only filters **inbound** traffic and allows all outbound traffic. The service only makes outbound HTTPS connections (Kite API, Cloudflare R2), so the default rule (SSH 22 only) is all it needs. You can remove the default HTTP 80 rule.
 
 ---
 
 ## Step 1 — Build the Linux binary on your Mac
 
 ```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ./build/stock-data-extract ./cmd/
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o stock-data-extract ./cmd/
+file stock-data-extract   # must say: ELF 64-bit LSB executable, x86-64, ... statically linked
 ```
 
-For ARM VPS (Hetzner CAX, Oracle Ampere, etc.):
+This writes `./stock-data-extract` in the repo root (gitignored). A Mach-O file there is a local Mac build and will not run on the server. Always rebuild with the command above before deploying.
+
+Before deploying, run the end-to-end test in an x86-64 Debian container (needs Docker Desktop). It builds the binary from the same source with the same flags and exercises it with `start.sh`, Litestream and Chromium:
+
 ```bash
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ./build/stock-data-extract ./cmd/
+./e2e/run-linux.sh      # ends with: ALL LINUX E2E CHECKS PASSED
 ```
 
 ---
 
-## Step 2 — Create the app user and directories on the VPS
+## Step 2 — Prepare the instance
+
+SSH in with the Lightsail key (download it from *Account → SSH keys*):
 
 ```bash
-# Run as root on the VPS
-useradd --system --shell /usr/sbin/nologin --home /opt/stock-data-extract stock
+ssh -i ~/.ssh/LightsailDefaultKey-ap-south-1.pem ubuntu@<instance-public-ip>
+```
 
-mkdir -p /opt/stock-data-extract /data
-chown stock:stock /opt/stock-data-extract /data
-chmod 750 /opt/stock-data-extract /data
+Install base packages and create the app user and directories:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y wget ca-certificates tmux sqlite3
+
+sudo useradd --system --shell /usr/sbin/nologin --home-dir /opt/stock-data-extract stock
+sudo mkdir -p /opt/stock-data-extract /data
+sudo chown stock:stock /opt/stock-data-extract /data
+sudo chmod 750 /opt/stock-data-extract /data
+```
+
+Optional. On a 512 MB plan, add 1 GB of swap so Chrome is not OOM-killed:
+
+```bash
+sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
 ---
 
-## Step 3 — Install Litestream on the VPS
+## Step 3 — Install Litestream
 
 ```bash
-# amd64
-wget -q https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz \
-  && tar -xzf litestream-v0.3.13-linux-amd64.tar.gz -C /usr/local/bin/ \
-  && rm litestream-v0.3.13-linux-amd64.tar.gz
+cd /tmp
+wget -q https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz
+sudo tar -xzf litestream-v0.3.13-linux-amd64.tar.gz -C /usr/local/bin/
+rm litestream-v0.3.13-linux-amd64.tar.gz
 
-# arm64
-wget -q https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-arm64.tar.gz \
-  && tar -xzf litestream-v0.3.13-linux-arm64.tar.gz -C /usr/local/bin/ \
-  && rm litestream-v0.3.13-linux-arm64.tar.gz
-
-litestream version   # verify
+litestream version   # verify: v0.3.13
 ```
 
 ---
 
-## Step 4 — Install Chrome on the VPS
+## Step 4 — Install Chrome
 
 Chrome is required for automated Kite token refresh.
 
-> **Do NOT use `apt install chromium-browser` on Ubuntu 20.04+.** That package is a Snap stub. Snap's `snap-confine` requires the `cap_dac_override` kernel capability which is unavailable in most LXC/VPS containers — Chrome will fail to start with `snap-confine is packaged without necessary permissions`.
-
-### amd64 — Google Chrome from Google's .deb
+> **Ubuntu: do NOT use `apt install chromium-browser`.** That package only installs a Snap. Use Google Chrome's `.deb` below.
 
 ```bash
+# Ubuntu: Google Chrome from Google's .deb
+cd /tmp
 wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-apt install -y ./google-chrome-stable_current_amd64.deb
+sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
 rm google-chrome-stable_current_amd64.deb
-
-# Verify
 google-chrome-stable --version
-```
 
-### arm64 (Hetzner CAX, Oracle Ampere, etc.)
-
-Google Chrome has no arm64 Linux build. Use Chromium from the Debian repository (a proper .deb, not Snap), or add the xtradeb PPA on Ubuntu:
-
-```bash
-# Debian (bullseye / bookworm) — native .deb
-apt install -y chromium
-
-# Ubuntu arm64 — non-Snap Chromium via xtradeb PPA
-add-apt-repository ppa:xtradeb/apps
-apt update && apt install -y chromium
-
-# Verify
+# Debian 12 alternative: native Chromium .deb (what the e2e test uses)
+sudo apt-get install -y chromium
 chromium --version
 ```
 
+The `.deb` adds Google's apt repository, so `apt upgrade` keeps Chrome up to date.
+
 ---
 
-## Step 5 — Copy files to the VPS
+## Step 5 — Copy files to the instance
+
+`/opt/stock-data-extract` is only writable by `stock`. Copy the files to a staging directory, then install them as `stock`:
 
 ```bash
-# From your local machine
-scp stock-data-extract config.yaml litestream.yml start.sh \
-    user@your-vps:/opt/stock-data-extract/
+# From your Mac (repo root)
+KEY=~/.ssh/LightsailDefaultKey-ap-south-1.pem
+HOST=ubuntu@<instance-public-ip>
+ssh -i "$KEY" "$HOST" 'mkdir -p /tmp/sde'
+scp -i "$KEY" stock-data-extract config.yaml litestream.yml start.sh "$HOST":/tmp/sde/
+```
 
-# On the VPS
-chmod +x /opt/stock-data-extract/start.sh
-chown -R stock:stock /opt/stock-data-extract/
+```bash
+# On the instance
+cd /tmp/sde
+sudo install -o stock -g stock -m 755 stock-data-extract start.sh /opt/stock-data-extract/
+sudo install -o stock -g stock -m 644 config.yaml litestream.yml /opt/stock-data-extract/
+rm -rf /tmp/sde
 ```
 
 ---
 
-## Step 6 — Create the `.env` file on the VPS
+## Step 6 — Create the `.env` file
 
 ```bash
-cat > /opt/stock-data-extract/.env << 'EOF'
+sudo tee /opt/stock-data-extract/.env > /dev/null << 'EOF'
 KITE_API_KEY=your_api_key
 KITE_API_SECRET=your_api_secret
 KITE_USER_ID=your_zerodha_user_id
@@ -132,21 +161,41 @@ R2_BUCKET=stock-data
 
 SQLITE_PATH=/data/stock.db
 LITESTREAM_BACKUP_PATH=sqlite-backup/stock.db
-CONFIG_PATH=/opt/stock-data-extract/config.yaml
-LITESTREAM_CONFIG=/opt/stock-data-extract/litestream.yml
 EOF
 
-# Restrict access — this file contains secrets
-chmod 600 /opt/stock-data-extract/.env
-chown stock:stock /opt/stock-data-extract/.env
+sudo chown stock:stock /opt/stock-data-extract/.env
+sudo chmod 600 /opt/stock-data-extract/.env
 ```
+
+Do not quote values or add spaces around `=`. systemd's `EnvironmentFile` and the shell both read this file.
+
+`CONFIG_PATH` and `LITESTREAM_CONFIG` default to the files next to `start.sh`. Set them only to use different files.
 
 ---
 
-## Step 7 — Create the systemd unit file
+## Step 7 — Create the manual-run helper
+
+Manual commands (`backfill`, `incremental`) need the same environment as the service, plus Litestream replicating while they write:
 
 ```bash
-cat > /etc/systemd/system/stock-data-extract.service << 'EOF'
+sudo tee /opt/stock-data-extract/ops-env.sh > /dev/null << 'EOF'
+# Source this file: loads .env and starts Litestream replication for this shell.
+set -a; . /opt/stock-data-extract/.env; set +a
+litestream replicate -config /opt/stock-data-extract/litestream.yml &
+LITESTREAM_PID=$!
+trap 'kill $LITESTREAM_PID; wait $LITESTREAM_PID' EXIT
+EOF
+sudo chown stock:stock /opt/stock-data-extract/ops-env.sh
+```
+
+When the shell exits, the trap stops Litestream, which flushes the remaining WAL to R2 first.
+
+---
+
+## Step 8 — Create the systemd unit file
+
+```bash
+sudo tee /etc/systemd/system/stock-data-extract.service > /dev/null << 'EOF'
 [Unit]
 Description=stock-data-extract — Zerodha historical data pipeline
 Documentation=https://github.com/prabhatrastogik/stock-data-extract
@@ -158,34 +207,24 @@ Type=simple
 User=stock
 Group=stock
 WorkingDirectory=/opt/stock-data-extract
-
-# Load all secrets from .env
 EnvironmentFile=/opt/stock-data-extract/.env
 
-# start.sh restores SQLite from R2, then runs:
-#   litestream replicate -exec "/app/stock-data-extract run"
-# Litestream becomes the main process (PID tracked by systemd).
-# On stop, systemd sends SIGTERM to litestream, which gracefully
-# stops the binary and flushes WAL segments to R2 before exiting.
+# start.sh restores SQLite from R2 only if /data/stock.db is missing, then runs
+#   litestream replicate -exec "/opt/stock-data-extract/stock-data-extract run"
+# Litestream is the main process. On stop, it forwards SIGTERM to the binary,
+# which cancels any running job at its next API call (progress up to the last
+# completed chunk is checkpointed), then Litestream flushes the WAL to R2.
 ExecStart=/opt/stock-data-extract/start.sh
+TimeoutStopSec=120
 
-# Give a running incremental job (up to ~2 min at 3 RPS for 213 symbols)
-# plus Litestream flush time before force-killing.
-TimeoutStopSec=300
-
-# Restart automatically on crash, but not on clean exit (e.g. token error
-# that requires manual intervention).
+# The scheduler only exits on a signal or a startup error (bad config, missing
+# env var, another process holding the lock). Restart covers crashes.
 Restart=on-failure
 RestartSec=30
 
-# Prevent credential leakage in core dumps
 PrivateTmp=true
-# NOTE: if Chrome is installed as a Snap package, remove NoNewPrivileges=true —
-# snap-confine needs setuid to acquire cap_dac_override and this flag blocks it.
-# The proper fix is to install Chrome as a non-Snap .deb (see Step 4).
 NoNewPrivileges=true
 
-# Log to journald (view with: journalctl -u stock-data-extract -f)
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=stock-data-extract
@@ -193,67 +232,139 @@ SyslogIdentifier=stock-data-extract
 [Install]
 WantedBy=multi-user.target
 EOF
+
+sudo systemctl daemon-reload
 ```
+
+Do not start it yet.
 
 ---
 
-## Step 8 — Enable and start the service
+## Step 9 — Run the initial backfill (new deployments)
+
+Run the backfills **before** starting the service. Start `tmux` as your login user so the session survives SSH disconnects, then switch to `stock` inside it:
 
 ```bash
-systemctl daemon-reload
-systemctl enable stock-data-extract    # start on boot
-systemctl start stock-data-extract
-
-# Check it came up cleanly
-systemctl status stock-data-extract
-journalctl -u stock-data-extract -f    # follow logs
-```
-
-Expected startup log:
-```
-Restoring SQLite from replica...
-[incremental] ...
-```
-
----
-
-## Step 9 — Run the initial backfill
-
-The service runs the **scheduler** (`run` command). For the initial backfill, run the binary directly as the `stock` user in a `tmux` session so it survives SSH disconnects:
-
-```bash
-# Stop the scheduler first to avoid two processes writing SQLite simultaneously
-systemctl stop stock-data-extract
-
-# Switch to the stock user and start tmux
-su -s /bin/bash stock
-cd /opt/stock-data-extract
 tmux new -s backfill
+sudo -u stock -H bash
+cd /opt/stock-data-extract
+source ./ops-env.sh
+```
 
-# Source env vars (start.sh does this automatically, but we're running manually)
-set -a && source .env && set +a
-
-# Restore SQLite from R2 before starting (start.sh normally does this)
-rm -f "$SQLITE_PATH" "${SQLITE_PATH}-shm" "${SQLITE_PATH}-wal"
-litestream restore -if-replica-exists -config litestream.yml "$SQLITE_PATH"
-
-# Start litestream replication in the background
-litestream replicate -config litestream.yml &
-LITESTREAM_PID=$!
-trap "kill $LITESTREAM_PID; wait $LITESTREAM_PID" EXIT INT TERM
-
-# Run backfills sequentially (do NOT run in parallel — see README)
+```bash
 ./stock-data-extract backfill --type equity  --interval day
 ./stock-data-extract backfill --type equity  --interval 15min
 ./stock-data-extract backfill --type futures --interval day
 ./stock-data-extract backfill --type options --interval day
+./stock-data-extract verify          # must print no problems and exit 0
+exit                                 # leaves the stock shell; Litestream flushes to R2
 
-# Ctrl-B D to detach from tmux; reattach with: tmux attach -t backfill
+# Ctrl-B D detaches from tmux; reattach with: tmux attach -t backfill
 ```
 
-Once all backfills are complete, restart the scheduler:
+Each backfill is resumable: rerun the same command after an interruption. A command exits non-zero if any series could not be completed. Rerunning it retries exactly those series.
+
+---
+
+## Step 10 — Enable and start the service
+
 ```bash
-systemctl start stock-data-extract
+sudo systemctl enable --now stock-data-extract
+
+systemctl status stock-data-extract
+journalctl -u stock-data-extract -f
+```
+
+Expected startup log:
+```
+Restoring SQLite from replica if no local database...
+... msg="database already exists, skipping"
+... msg="replicating to" name=s3 type=s3 sync-interval=20m0s ...
+Scheduler started (Asia/Kolkata). Incremental: "0 8 * * 2-6"  Backfill: "0 10 * * 6"
+```
+
+Nothing is fetched at startup. The incremental job runs Tue–Sat at 08:00 IST and the catch-up backfill on Saturday at 10:00 IST. Lightsail instances run in UTC; the schedules are IST regardless.
+
+`enable` also starts the service after a reboot, including the reboots Lightsail does for host maintenance.
+
+---
+
+## Updating the binary
+
+Linux refuses to overwrite a running executable (`Text file busy`), so stage the new files and swap them in while the service is stopped:
+
+```bash
+# Mac: build, test, upload to staging
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o stock-data-extract ./cmd/
+./e2e/run-linux.sh
+ssh -i "$KEY" "$HOST" 'mkdir -p /tmp/sde'
+scp -i "$KEY" stock-data-extract config.yaml "$HOST":/tmp/sde/
+```
+
+```bash
+# Instance
+sudo systemctl stop stock-data-extract
+sudo install -o stock -g stock -m 755 /tmp/sde/stock-data-extract /opt/stock-data-extract/
+sudo install -o stock -g stock -m 644 /tmp/sde/config.yaml /opt/stock-data-extract/
+rm -rf /tmp/sde
+sudo systemctl start stock-data-extract
+```
+
+Stopping cancels a running job; progress up to the last completed chunk is checkpointed and the next run resumes from it.
+
+The local SQLite on `/data` is kept across restarts. It is only restored from R2 if the file is missing, e.g. on a new instance. To restore on purpose: stop the service, `sudo rm /data/stock.db*`, start the service.
+
+---
+
+## Upgrading an existing deployment (and repairing its data)
+
+Releases before December 2026 had bugs that left permanent gaps:
+- a day missed by the incremental run was never refetched;
+- history was never backfilled if the scheduler ran before the backfill;
+- 15-minute data skipped the last day of every month;
+- NIFTY options files also contained NIFTYNXT50 contracts.
+
+The new code cannot create these gaps, but existing data has to be repaired once.
+
+1. **Stop the service and deploy.** Deploy the new binary, `config.yaml` and `start.sh` (Step 5), plus `ops-env.sh` (Step 7) if you don't have it. The new `config.yaml` writes cron schedules in IST with `cron.timezone: "Asia/Kolkata"`; the old one used UTC times. Deploy both together.
+
+2. **See the damage** (read-only). In tmux as in Step 9 (`sudo -u stock -H bash`, `cd /opt/stock-data-extract`, `source ./ops-env.sh`):
+   ```bash
+   ./stock-data-extract verify > verify-before.txt; tail verify-before.txt
+   ```
+   Each line names a series, its missing trading days and whether its history starts late.
+
+3. **Re-fetch everything from `backfill_from`.** Writes are idempotent (deduplicated on timestamp), so re-fetching is safe. It is also the only way to fix the month-end 15-minute gaps and the NIFTY options files. In the same shell, with the service still stopped:
+   ```bash
+   ./stock-data-extract backfill --type equity  --interval day   --from-start
+   ./stock-data-extract backfill --type equity  --interval 15min --from-start
+   ./stock-data-extract backfill --type futures --interval day   --from-start
+   ./stock-data-extract backfill --type options --interval day   --from-start
+   ```
+   At 3 requests/second this takes roughly 2–3 hours with the default config. The 15-minute equity run is the longest. If interrupted, rerun the same command **without** `--from-start`: it resumes from the checkpoint it reached.
+
+   The NIFTY options files still contain the NIFTYNXT50 rows written by the old code. To remove them, delete `NFO/OPT/NIFTY/` in R2 before running the options command.
+
+4. **Confirm** that `./stock-data-extract verify` exits 0, `exit` the stock shell, then `sudo systemctl start stock-data-extract`.
+
+---
+
+## Running commands manually
+
+Writing commands (`incremental`, `backfill`) need the service stopped (the lock enforces this):
+
+```bash
+sudo systemctl stop stock-data-extract
+sudo -u stock -H bash -c 'cd /opt/stock-data-extract && . ./ops-env.sh && ./stock-data-extract incremental'
+sudo systemctl start stock-data-extract
+```
+
+`incremental` fetches every day from each series' checkpoint up to the last trading day, so running it after downtime fills the gap.
+
+`verify` is read-only and can run while the service is up:
+
+```bash
+sudo -u stock -H bash -c 'set -a; . /opt/stock-data-extract/.env; set +a; cd /opt/stock-data-extract && ./stock-data-extract verify'
 ```
 
 ---
@@ -261,50 +372,24 @@ systemctl start stock-data-extract
 ## Managing the service
 
 ```bash
-# Status
 systemctl status stock-data-extract
-
-# Logs (last 100 lines)
-journalctl -u stock-data-extract -n 100
-
-# Follow live logs
-journalctl -u stock-data-extract -f
-
-# Restart (e.g. after config change)
-systemctl restart stock-data-extract
-
-# Stop cleanly (waits up to 5 minutes for running job to finish)
-systemctl stop stock-data-extract
+journalctl -u stock-data-extract -n 100     # last 100 lines
+journalctl -u stock-data-extract -f         # follow
+sudo systemctl restart stock-data-extract   # e.g. after a config change
+sudo systemctl stop stock-data-extract      # cancels a running job; progress is checkpointed
 ```
 
-### Run an incremental sync manually
-
-To trigger a single incremental pass on demand (without waiting for the cron schedule):
-
-```bash
-su -s /bin/bash stock -c \
-  "set -a && source /opt/stock-data-extract/.env && set +a && \
-   /opt/stock-data-extract/stock-data-extract incremental"
-```
-
-This runs the same logic as the cron job: fetches today's instruments snapshot, then extracts yesterday's candles for all non-disabled asset types.
+A run that could not complete some series logs `N of M series incomplete`. Those series are retried on the next run. If they keep failing, run `verify`.
 
 ---
 
-## Updating the binary
+## SQLite backup and recovery
 
-```bash
-# On your local machine — build for the VPS architecture
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o stock-data-extract ./cmd/
+Litestream ships WAL changes to R2 every `sync-interval` (20 minutes in `litestream.yml`) and on clean shutdown. If the instance is lost, up to 20 minutes of checkpoint updates can be lost. The data in R2 is not affected: on the new instance the affected chunks are simply fetched again. To move to a new instance, repeat Steps 2–8 and Step 10. `start.sh` restores the database from R2 on first start, so skip the backfill.
 
-# Copy new binary and any changed config
-scp stock-data-extract config.yaml user@your-vps:/opt/stock-data-extract/
+Lightsail snapshots are optional. R2 already holds both the data and the SQLite replica.
 
-# On the VPS — restart the service
-systemctl restart stock-data-extract
-```
-
-The restart triggers a fresh SQLite restore from R2, so the service always starts from the canonical state regardless of what happened in the previous run.
+Never point a second machine (for example `./run-local.sh` on your Mac) at the production bucket and `LITESTREAM_BACKUP_PATH` while the service runs. The two Litestream writers would corrupt the replica.
 
 ---
 
@@ -313,23 +398,7 @@ The restart triggers a fresh SQLite restore from R2, so the service always start
 If auto-refresh stops working (Kite UI change, TOTP secret rotated, etc.):
 
 ```bash
-su -s /bin/bash stock -c \
-  "set -a && source /opt/stock-data-extract/.env && set +a && \
-   /opt/stock-data-extract/stock-data-extract token-refresh"
+sudo -u stock -H bash -c 'set -a; . /opt/stock-data-extract/.env; set +a; /opt/stock-data-extract/stock-data-extract token-refresh'
 ```
 
-Copy the printed `KITE_ACCESS_TOKEN=...` into `/opt/stock-data-extract/.env`, then:
-```bash
-systemctl restart stock-data-extract
-```
-
----
-
-## Firewall
-
-The service makes **outbound** connections only (Kite API, Cloudflare R2). No inbound ports need to be opened.
-
-```bash
-# UFW example — outbound is allowed by default
-ufw allow out 443/tcp   # HTTPS to Kite and R2 (likely already allowed)
-```
+On failure a screenshot is written to `/tmp/kite-login-debug.png`. When the failure happens inside the service, that file is in the service's private `/tmp`, which only exists while the service runs. Use the manual command above to get a screenshot you can copy off with `scp`. As a stopgap, put the printed `KITE_ACCESS_TOKEN=...` in `.env` and restart. It is valid until 6 AM IST the next day.

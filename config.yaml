@@ -43,6 +43,9 @@ kite:
     day: 365
     15min: 60
 
+instruments_retention_days: 365 # instrument snapshots kept in SQLite; R2 keeps all
+
 cron:
-  schedule: "30 2 * * 2-6" # Tue–Sat 8:00 AM IST: fetch previous trading day
-  backfill_schedule: "30 4 * * 6" # Saturday 10:00 AM IST: catch up any missed days
+  timezone: "Asia/Kolkata" # schedules below are IST regardless of host timezone
+  schedule: "0 8 * * 2-6" # Tue–Sat 8:00 AM IST: fetch up to the previous trading day
+  backfill_schedule: "0 10 * * 6" # Saturday 10:00 AM IST: catch-up backfill

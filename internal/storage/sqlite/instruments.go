@@ -51,21 +51,39 @@ func (d *DB) UpsertInstruments(date time.Time, records []pq.InstrumentRecord) er
 	return tx.Commit()
 }
 
+// latestSnapshot is a SQL fragment selecting the most recent snapshot date for
+// the exchange bound to its placeholder. Snapshots are tracked per exchange so a
+// partial fetch (e.g. backfill loading only NFO) never hides another exchange.
+const instrumentCols = `SELECT instrument_token, exchange_token, tradingsymbol, name, exchange,
+		       instrument_type, segment, expiry, strike, lot_size, tick_size`
+
+const latestSnapshot = `(SELECT MAX(snapshot_date) FROM instruments WHERE exchange = ?)`
+
 func (d *DB) LatestInstruments(exchange, instrumentType string) ([]pq.InstrumentRecord, error) {
 	rows, err := d.db.Query(`
 		SELECT instrument_token, exchange_token, tradingsymbol, name, exchange,
-		       instrument_type, segment, expiry, strike, lot_size, tick_size
+               instrument_type, segment, expiry, strike, lot_size, tick_size
 		FROM instruments
-		WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
+		WHERE snapshot_date = `+latestSnapshot+`
 		  AND exchange = ?
 		  AND instrument_type = ?
-	`, exchange, instrumentType)
+	`, exchange, exchange, instrumentType)
 	if err != nil {
 		return nil, fmt.Errorf("query latest instruments: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
 	return scanInstruments(rows)
+}
+
+// HasInstruments reports whether any snapshot exists for exchange.
+func (d *DB) HasInstruments(exchange string) (bool, error) {
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM instruments WHERE exchange = ? LIMIT 1)`, exchange).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("check instruments %s: %w", exchange, err)
+	}
+	return n > 0, nil
 }
 
 // FnOEquityInstruments returns NSE EQ instruments whose tradingsymbol appears as
@@ -76,36 +94,30 @@ func (d *DB) FnOEquityInstruments(equityExchange string, futuresExchanges []stri
 		return d.LatestInstruments(equityExchange, "EQ")
 	}
 
-	ph := make([]string, len(futuresExchanges))
-	for i := range ph {
-		ph[i] = "?"
+	// One "(exchange = ? AND snapshot_date = latest-for-that-exchange)" clause per futures exchange.
+	clauses := make([]string, len(futuresExchanges))
+	args := []interface{}{equityExchange, equityExchange}
+	for i, ex := range futuresExchanges {
+		clauses[i] = "(exchange = ? AND snapshot_date = " + latestSnapshot + ")"
+		args = append(args, ex, ex)
 	}
 
 	// Kite stores NSE indices with instrument_type='EQ' and segment='INDICES'.
 	// Exclude them from the EQ/F&O result so they don't accidentally appear here
 	// even if their tradingsymbol happened to match a FUT name.
 	query := fmt.Sprintf(`
-		SELECT instrument_token, exchange_token, tradingsymbol, name, exchange,
-		       instrument_type, segment, expiry, strike, lot_size, tick_size
+		`+instrumentCols+`
 		FROM instruments
-		WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
+		WHERE snapshot_date = `+latestSnapshot+`
 		  AND exchange = ?
 		  AND instrument_type = 'EQ'
 		  AND segment != 'INDICES'
 		  AND tradingsymbol IN (
 		      SELECT DISTINCT name
 		      FROM instruments
-		      WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
-		        AND exchange IN (%s)
-		        AND instrument_type = 'FUT'
+		      WHERE instrument_type = 'FUT' AND (%s)
 		  )
-	`, strings.Join(ph, ","))
-
-	args := make([]interface{}, 0, 1+len(futuresExchanges))
-	args = append(args, equityExchange)
-	for _, ex := range futuresExchanges {
-		args = append(args, ex)
-	}
+	`, strings.Join(clauses, " OR "))
 
 	rows, err := d.db.Query(query, args...)
 	if err != nil {
@@ -121,13 +133,12 @@ func (d *DB) FnOEquityInstruments(equityExchange string, futuresExchanges []stri
 // so LatestInstruments("NSE","INDICES") would return nothing.
 func (d *DB) LatestInstrumentsBySegment(exchange, segment string) ([]pq.InstrumentRecord, error) {
 	rows, err := d.db.Query(`
-		SELECT instrument_token, exchange_token, tradingsymbol, name, exchange,
-		       instrument_type, segment, expiry, strike, lot_size, tick_size
+		`+instrumentCols+`
 		FROM instruments
-		WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
+		WHERE snapshot_date = `+latestSnapshot+`
 		  AND exchange = ?
 		  AND segment = ?
-	`, exchange, segment)
+	`, exchange, exchange, segment)
 	if err != nil {
 		return nil, fmt.Errorf("query instruments by segment: %w", err)
 	}
@@ -135,55 +146,34 @@ func (d *DB) LatestInstrumentsBySegment(exchange, segment string) ([]pq.Instrume
 	return scanInstruments(rows)
 }
 
-func (d *DB) SearchInstruments(query string, limit int) ([]pq.InstrumentRecord, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	pattern := "%" + query + "%"
+// LatestOptionContracts returns the CE and PE contracts for one underlying.
+// Matches on the exact Kite name field, which for NFO derivatives is the
+// underlying symbol ("NIFTY", "RELIANCE"). A tradingsymbol prefix match would
+// wrongly include e.g. NIFTYNXT50 contracts under NIFTY.
+func (d *DB) LatestOptionContracts(exchange, underlying string) ([]pq.InstrumentRecord, error) {
 	rows, err := d.db.Query(`
-		SELECT instrument_token, exchange_token, tradingsymbol, name, exchange,
-		       instrument_type, segment, expiry, strike, lot_size, tick_size
+		`+instrumentCols+`
 		FROM instruments
-		WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
-		  AND (tradingsymbol LIKE ? OR name LIKE ?)
-		LIMIT ?
-	`, pattern, pattern, limit)
+		WHERE snapshot_date = `+latestSnapshot+`
+		  AND exchange = ?
+		  AND name = ?
+		  AND instrument_type IN ('CE', 'PE')
+	`, exchange, exchange, underlying)
 	if err != nil {
-		return nil, fmt.Errorf("search instruments: %w", err)
+		return nil, fmt.Errorf("query option contracts %s: %w", underlying, err)
 	}
 	defer func() { _ = rows.Close() }()
-
 	return scanInstruments(rows)
 }
 
-func (d *DB) OptionExpiries(underlying string) ([]time.Time, error) {
-	rows, err := d.db.Query(`
-		SELECT DISTINCT expiry
-		FROM instruments
-		WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM instruments)
-		  AND tradingsymbol LIKE (? || '%')
-		  AND instrument_type IN ('CE','PE')
-		  AND expiry != ''
-		ORDER BY expiry
-	`, underlying)
+// PruneInstruments deletes snapshots older than before. The daily Parquet
+// snapshots in R2 keep the full history; SQLite only needs recent ones.
+func (d *DB) PruneInstruments(before time.Time) (int64, error) {
+	res, err := d.db.Exec(`DELETE FROM instruments WHERE snapshot_date < ?`, before.Format("2006-01-02"))
 	if err != nil {
-		return nil, fmt.Errorf("query option expiries: %w", err)
+		return 0, fmt.Errorf("prune instruments: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var expiries []time.Time
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		t, err := time.Parse("2006-01-02", s)
-		if err != nil {
-			continue
-		}
-		expiries = append(expiries, t)
-	}
-	return expiries, rows.Err()
+	return res.RowsAffected()
 }
 
 func scanInstruments(rows interface {

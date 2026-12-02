@@ -4,35 +4,21 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"time"
+
+	kiteconnect "github.com/zerodha/gokiteconnect/v4"
 
 	"github.com/prabhatrastogik/stock-data-extract/internal/provider"
 )
 
 func (p *KiteProvider) Instruments(ctx context.Context, exchange string) ([]provider.Instrument, error) {
-	if err := p.limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
-
-	raw, err := p.kc.GetInstrumentsByExchange(exchange)
-	backoff := p.initialBackoff
-	if backoff == 0 {
-		backoff = time.Second
-	}
-	for attempt := 1; attempt < 3 && err != nil; attempt++ {
-		if !isRateLimitError(err) {
-			return nil, fmt.Errorf("kite instruments %s: %w", exchange, err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff):
-			backoff *= 2
-		}
-		raw, err = p.kc.GetInstrumentsByExchange(exchange)
-	}
+	var raw kiteconnect.Instruments
+	err := p.withRetry(ctx, func() error {
+		var callErr error
+		raw, callErr = p.kc.GetInstrumentsByExchange(exchange)
+		return callErr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("kite instruments %s after retries: %w", exchange, err)
+		return nil, fmt.Errorf("kite instruments %s: %w", exchange, err)
 	}
 
 	out := make([]provider.Instrument, 0, len(raw))
