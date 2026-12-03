@@ -59,10 +59,13 @@ cron:
 YAML
 
 bin() { "$APP/stock-data-extract" "$@"; }
+logins() { grep -c "POST /session/token" "$LOG/fakekite.log" || true; }
+TOKEN_CACHE=/data/kite-token.json
 count() { sqlite3 "$SQLITE_PATH" "$1"; }
 
 step "start fake Kite (429 on every 11th historical call) and create bucket"
-"$APP/fakekite" -addr 127.0.0.1:8765 -rate-limit-every 11 >"$LOG/fakekite.log" 2>&1 &
+start_fakekite() { "$APP/fakekite" -addr 127.0.0.1:8765 -rate-limit-every 11 >>"$LOG/fakekite.log" 2>&1 & FK_PID=$!; }
+start_fakekite
 for _ in $(seq 30); do wget -q -O /dev/null http://127.0.0.1:8765/connect/login && break; sleep 0.5; done
 for _ in $(seq 60); do wget -q -O /dev/null --method=PUT "$R2_ENDPOINT/$R2_BUCKET" && break; sleep 1; done
 pass "fake Kite and S3 bucket ready"
@@ -71,27 +74,38 @@ step "binary metadata"
 check "running on x86_64" grep -qx x86_64 <(uname -m)
 chromium --version
 
-step "token-refresh drives headless Chromium through the login flow"
+step "token-refresh drives headless Chromium through the login flow and caches the token"
 bin token-refresh >"$LOG/token.log" 2>&1 || { cat "$LOG/token.log"; fail "token-refresh exited non-zero"; }
 check "access token printed" grep -q "export KITE_ACCESS_TOKEN=access-" "$LOG/token.log"
+check "token cached with mode 600" test "$(stat -c %a "$TOKEN_CACHE")" = 600
+check "one login so far" test "$(logins)" -eq 1
 
-step "backfills (no token set: each must auto-login via Chromium)"
+step "backfills reuse the cached token: no further logins"
 for job in "equity day" "equity 15min" "futures day" "options day"; do
   read -r typ iv <<<"$job"
   bin backfill --type "$typ" --interval "$iv" >"$LOG/backfill-$typ-$iv.log" 2>&1 \
     || { tail -20 "$LOG/backfill-$typ-$iv.log"; fail "backfill $job"; }
   pass "backfill $job"
 done
-check "each backfill logged in once" test "$(cat "$LOG"/backfill-*.log | grep -c "token refreshed")" -eq 4
+check "every backfill used the cached token" test "$(grep -l "using cached Kite access token" "$LOG"/backfill-*.log | wc -l)" -eq 4
+check "still one login after four backfills" test "$(logins)" -eq 1
 check "checkpoints written" test "$(count "SELECT COUNT(*) FROM extraction_state")" -gt 0
 
 step "verify reports no gaps"
 bin verify >"$LOG/verify.log" 2>&1 || { cat "$LOG/verify.log"; fail "verify found problems"; }
 pass "verify clean"
 
-step "incremental is a no-op catch-up after a complete backfill"
+step "invalidated token: exactly one new login, then the new token is cached"
+kill "$FK_PID"; wait "$FK_PID" 2>/dev/null || true
+start_fakekite # a restarted fake Kite has forgotten every session
+for _ in $(seq 30); do wget -q -O /dev/null http://127.0.0.1:8765/connect/login && break; sleep 0.5; done
+OLD_TOKEN=$(cat "$TOKEN_CACHE")
 bin incremental >"$LOG/incremental.log" 2>&1 || { tail -20 "$LOG/incremental.log"; fail "incremental"; }
 check "incremental ok, snapshot written" grep -q "instruments snapshot written" "$LOG/incremental.log"
+check "logged in exactly once more" test "$(logins)" -eq 2
+check "cache holds the new token" test "$(cat "$TOKEN_CACHE")" != "$OLD_TOKEN"
+bin incremental >"$LOG/incremental2.log" 2>&1 || { tail -20 "$LOG/incremental2.log"; fail "second incremental"; }
+check "next run reuses it" test "$(logins)" -eq 2
 
 step "process lock: a second writer is refused while the scheduler runs"
 "$APP/stock-data-extract" run >"$LOG/run.log" 2>&1 & # not via bin(): $! must be the binary itself
@@ -123,6 +137,8 @@ AFTER=$(count "SELECT COUNT(*) FROM extraction_state")
 kill -TERM "$START_PID"; wait "$START_PID" || true
 [ "$AFTER" = "$BEFORE" ] || tail -20 "$LOG/start2.log"
 check "restored $AFTER of $BEFORE checkpoints from replica" test "$AFTER" = "$BEFORE"
+
+check "no logins from the scheduler or start.sh (cached token reused)" test "$(logins)" -eq 2
 
 echo
 echo "ALL LINUX E2E CHECKS PASSED"

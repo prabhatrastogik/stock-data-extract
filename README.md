@@ -8,7 +8,7 @@ A self-hosted Go binary that extracts historical OHLC data from the Zerodha Kite
 
 - **Backfill**: fetches daily candles from 2004 and 15-minute candles from 2020 for the NSE F&O stock universe and selected indices, plus NFO futures and options for currently listed contracts.
 - **Incremental**: a cron job (Tue–Sat 08:00 IST) fetches every day since each series' checkpoint up to the previous trading day, so it catches up automatically after downtime.
-- **Automated login**: drives headless Chrome through the Zerodha TOTP login. The session is refreshed at startup and again if Kite rejects it mid-run (tokens expire at 6 AM IST).
+- **Automated login**: drives headless Chrome through the Zerodha TOTP login when there is no valid token, at startup or if Kite rejects it mid-run. The token is cached next to the database (`kite-token.json`, mode 600, never replicated) and shared by every command until it expires at 06:00 IST, so there is about one login per day.
 - **Gap-free checkpoints**: every series has a checkpoint, and everything from `backfill_from` up to it has been written. Failures stop the series rather than leave holes, and the next run retries.
 - **Verifiable**: `stock-data-extract verify` compares checkpoints against the data actually in R2 and reports missing trading days.
 
@@ -90,6 +90,7 @@ KITE_USER_ID=...          # your Zerodha user ID (e.g. AB1234)
 KITE_PASSWORD=...
 KITE_TOTP_SECRET=...      # base32 secret from the 2FA setup page, not a 6-digit code
 # KITE_ACCESS_TOKEN=...   # only needed without the three above
+# KITE_TOKEN_CACHE=...    # token cache path (default: kite-token.json next to SQLITE_PATH)
 
 # Cloudflare R2
 R2_ACCOUNT_ID=...

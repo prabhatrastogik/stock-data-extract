@@ -77,11 +77,16 @@ func main() {
 		os.Getenv("R2_ENDPOINT"), // test-only override (MinIO)
 	)
 
-	kiteProvider := kiteprovider.New(
-		mustEnv("KITE_API_KEY"),
-		os.Getenv("KITE_ACCESS_TOKEN"), // optional if auto-refresh credentials are set
-		cfg.Kite.RateLimitRPS,
-	)
+	// Start from the token cached by an earlier process today, so separate
+	// commands share one login. Otherwise fall back to KITE_ACCESS_TOKEN (optional
+	// when auto-refresh credentials are set); an invalid token triggers a login.
+	cache := tokenCache()
+	accessToken := os.Getenv("KITE_ACCESS_TOKEN")
+	if tok, ok := cache.Load(); ok {
+		accessToken = tok
+		log.Printf("using cached Kite access token from %s", cache.Path)
+	}
+	kiteProvider := kiteprovider.New(mustEnv("KITE_API_KEY"), accessToken, cfg.Kite.RateLimitRPS)
 	if uri := os.Getenv("KITE_API_BASE_URI"); uri != "" { // test-only override (fake Kite)
 		kiteProvider.SetBaseURI(uri)
 	}
@@ -91,7 +96,7 @@ func main() {
 		Store:    r2,
 		DB:       db,
 		Cfg:      cfg,
-		Refresh:  buildRefresher(),
+		Refresh:  buildRefresher(cache),
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -273,19 +278,44 @@ func runTokenRefresh() {
 	}
 
 	fmt.Println("\nAccess token obtained successfully.")
-	fmt.Printf("\nSet it in your deployment (e.g. as KITE_ACCESS_TOKEN secret), or locally:\n")
+	cache := tokenCache()
+	if err := cache.Save(accessToken); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not cache token: %v\n", err)
+	} else {
+		fmt.Printf("Cached in %s: other commands on this host reuse it until 06:00 IST.\n", cache.Path)
+	}
+	fmt.Printf("\nTo use it elsewhere:\n")
 	fmt.Printf("  export KITE_ACCESS_TOKEN=%s\n", accessToken)
 }
 
+// tokenCache returns the access-token cache, kept next to the SQLite file
+// (outside the database, so Litestream never copies it to R2).
+// KITE_TOKEN_CACHE overrides the path.
+func tokenCache() kiteprovider.TokenCache {
+	path := os.Getenv("KITE_TOKEN_CACHE")
+	if path == "" {
+		path = filepath.Join(filepath.Dir(config.SQLitePath()), "kite-token.json")
+	}
+	return kiteprovider.TokenCache{Path: path, APIKey: mustEnv("KITE_API_KEY")}
+}
+
 // buildRefresher returns an automated-login refresher when credentials are
-// configured, or nil to disable auto-refresh.
-func buildRefresher() extractor.Refresher {
+// configured, or nil to disable auto-refresh. New tokens are cached for later
+// processes.
+func buildRefresher(cache kiteprovider.TokenCache) extractor.Refresher {
 	if os.Getenv("KITE_USER_ID") == "" || os.Getenv("KITE_PASSWORD") == "" || os.Getenv("KITE_TOTP_SECRET") == "" {
 		return nil
 	}
 	lc := loginConfig(false)
 	return func(ctx context.Context) (string, error) {
-		return kiteprovider.AutoLogin(ctx, lc)
+		token, err := kiteprovider.AutoLogin(ctx, lc)
+		if err != nil {
+			return "", err
+		}
+		if err := cache.Save(token); err != nil {
+			log.Printf("warning: could not cache access token: %v", err)
+		}
+		return token, nil
 	}
 }
 

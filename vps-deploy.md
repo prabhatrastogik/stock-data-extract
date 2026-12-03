@@ -28,7 +28,8 @@ The commands below use `ubuntu@`; on Debian use `admin@`. Both users have passwo
 
 /data/
 ├── stock.db             ← SQLite (replicated to R2 by Litestream)
-└── stock.db.lock        ← held by whichever stock-data-extract process is running
+├── stock.db.lock        ← held by whichever stock-data-extract process is running
+└── kite-token.json      ← today's Kite access token, shared by all commands (mode 600; not replicated)
 ```
 
 A dedicated `stock` user runs the service. systemd starts it on boot and restarts it on crash.
@@ -401,4 +402,10 @@ If auto-refresh stops working (Kite UI change, TOTP secret rotated, etc.):
 sudo -u stock -H bash -c 'set -a; . /opt/stock-data-extract/.env; set +a; /opt/stock-data-extract/stock-data-extract token-refresh'
 ```
 
-On failure a screenshot is written to `/tmp/kite-login-debug.png`. When the failure happens inside the service, that file is in the service's private `/tmp`, which only exists while the service runs. Use the manual command above to get a screenshot you can copy off with `scp`. As a stopgap, put the printed `KITE_ACCESS_TOKEN=...` in `.env` and restart. It is valid until 6 AM IST the next day.
+A successful `token-refresh` writes the token to `/data/kite-token.json`. The service and every manual command on this host pick it up automatically until 06:00 IST, so nothing needs editing or restarting.
+
+On failure a screenshot is written to `/tmp/kite-login-debug.png`. When the failure happens inside the service, that file is in the service's private `/tmp`, which only exists while the service runs. Use the manual command above to get a screenshot you can copy off with `scp`.
+
+### How often it logs in
+
+Kite tokens are valid until 06:00 IST the next morning. The first command after 06:00 logs in once and caches the token in `/data/kite-token.json`. Every later command and service restart that day reuses it. A new login happens only when the cached token is from before the last 06:00 IST, or when Kite rejects it, which re-caches the new one. Expect one browser login per day, normally from the 08:00 IST incremental run. The log shows `using cached Kite access token` when the cache is used.

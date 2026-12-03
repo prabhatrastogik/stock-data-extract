@@ -166,7 +166,7 @@ Exits 0 when clean. Exits 1 with one line per problem otherwise; repair with `ba
 
 ### `token-refresh`
 
-Performs an automated Kite browser login and prints a fresh access token. Does **not** start Litestream or restore SQLite.
+Performs an automated Kite browser login, prints a fresh access token, and caches it in `kite-token.json` next to the SQLite file (`./data/kite-token.json` by default). Does **not** start Litestream or restore SQLite.
 
 ```sh
 ./run-local.sh token-refresh
@@ -179,7 +179,7 @@ On success, prints:
 export KITE_ACCESS_TOKEN=<token>
 ```
 
-Add that line to your `.env`, or just set the three auto-refresh env vars: every command validates the token at startup and logs in again when it is invalid, and it also does so mid-run if the token expires during a long job.
+You normally don't need that line: every command on the same machine reads the cached token until it expires at 06:00 IST. Commands with the three auto-refresh env vars set log in by themselves when there is no valid token, at startup or mid-run, and cache the result. So expect one browser login per day, not one per command.
 
 **Debug mode** — opens a visible Chrome window so you can watch the login flow:
 
@@ -204,7 +204,7 @@ All variables are loaded from `.env` in the current directory. The table below c
 
 ### Kite auto-refresh (recommended)
 
-If all three are set, the binary refreshes the access token automatically: at the start of each incremental run and backfill, and whenever Kite rejects the token mid-run. `KITE_ACCESS_TOKEN` becomes optional.
+If all three are set, the binary logs in automatically when it has no valid token: at the start of a command, or when Kite rejects the token mid-run. The new token is cached (see `token-refresh`), so later commands that day reuse it. `KITE_ACCESS_TOKEN` becomes optional.
 
 > **Do not run multiple `./run-local.sh backfill` terminals in parallel.** Each invocation starts its own Litestream replication process writing to the same R2 path — multiple concurrent writers corrupt the backup. Run equity, futures, and options backfills sequentially.
 
@@ -218,7 +218,8 @@ If all three are set, the binary refreshes the access token automatically: at th
 
 | Variable | Example | Description |
 |---|---|---|
-| `KITE_ACCESS_TOKEN` | `abcdef...` | Valid access token. Required only if auto-refresh credentials above are not set. Expires at 6:00 AM IST daily. |
+| `KITE_ACCESS_TOKEN` | `abcdef...` | Valid access token. Used only when there is no valid cached token. Required only if auto-refresh credentials above are not set. Expires at 6:00 AM IST daily. |
+| `KITE_TOKEN_CACHE` | `./data/kite-token.json` | Where the access token is cached between commands. Defaults to `kite-token.json` next to `SQLITE_PATH`. Holds a live credential (mode 600). |
 
 ### Cloudflare R2 (required)
 

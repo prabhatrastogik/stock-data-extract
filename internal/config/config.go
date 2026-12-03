@@ -101,6 +101,14 @@ func validateAsset(name string, intervals []string, backfillFrom map[string]stri
 	return nil
 }
 
+// SQLitePath returns the database path from SQLITE_PATH, or the local dev default.
+func SQLitePath() string {
+	if p := os.Getenv("SQLITE_PATH"); p != "" {
+		return p
+	}
+	return "./data/stock.db"
+}
+
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -113,10 +121,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	// Single source of truth: env vars (must match litestream.yml and start.sh)
-	cfg.SQLitePath = os.Getenv("SQLITE_PATH")
-	if cfg.SQLitePath == "" {
-		cfg.SQLitePath = "./data/stock.db" // local dev default
-	}
+	cfg.SQLitePath = SQLitePath()
 	cfg.R2Bucket = os.Getenv("R2_BUCKET")
 
 	// Validation
