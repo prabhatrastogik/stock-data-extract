@@ -75,7 +75,7 @@ stock-data-extract token-refresh                         automated login; print 
 - Chrome or Chromium (for automated login)
 - A Zerodha Kite Connect app with historical data access
 - A Cloudflare R2 bucket and an API token with Object Read & Write on it
-- Litestream v0.3.13 (see `run-local.md` for macOS install)
+- Litestream 0.5.6, the same version as production (see `run-local.md` for macOS install)
 - Docker Desktop, only to run the end-to-end tests
 
 ### Environment variables

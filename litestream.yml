@@ -1,3 +1,13 @@
+# Litestream 0.5.x configuration (keys differ from 0.3.x; 0.5 silently ignores
+# unknown keys, so check names against the 0.5 docs when editing).
+
+# Full snapshot of the DB once a day, kept for a day. These are the 0.5
+# defaults, written out so the file says what runs. Shorter retention means more
+# frequent bulk deletes in R2, which R2 throttles (HTTP 429).
+snapshot:
+  interval: 24h
+  retention: 24h
+
 dbs:
   - path: ${SQLITE_PATH}
     replicas:
@@ -9,6 +19,4 @@ dbs:
         secret-access-key: ${R2_SECRET_ACCESS_KEY}
         region: auto
         force-path-style: true
-        sync-interval: 20m
-        retention: 2h
-        retention-check-interval: 1h
+        sync-interval: 20m # WAL shipped to R2 every 20 minutes and on shutdown

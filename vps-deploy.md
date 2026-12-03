@@ -91,12 +91,16 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ```bash
 cd /tmp
-wget -q https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz
-sudo tar -xzf litestream-v0.3.13-linux-amd64.tar.gz -C /usr/local/bin/
-rm litestream-v0.3.13-linux-amd64.tar.gz
+wget -q https://github.com/benbjohnson/litestream/releases/download/v0.5.6/litestream-0.5.6-linux-x86_64.tar.gz
+sudo tar -xzf litestream-0.5.6-linux-x86_64.tar.gz -C /usr/local/bin/ litestream
+rm litestream-0.5.6-linux-x86_64.tar.gz
 
-litestream version   # verify: v0.3.13
+litestream version   # verify: 0.5.6
 ```
+
+Use exactly this version: `litestream.yml` uses 0.5 keys, and `./e2e/run-linux.sh` tests against 0.5.6 by default. To upgrade Litestream later, run `LITESTREAM_VERSION=<new> ./e2e/run-linux.sh` first, then change the default in `e2e/Dockerfile` and `e2e/run-linux.sh`.
+
+R2 sometimes answers Litestream's cleanup of old backup files with `retention enforcement failed … 429 … Reduce your concurrent request rate`. That is R2 throttling bulk deletes. Litestream retries on later cycles, and backups are unaffected. If the same `delete batch of N objects` keeps failing for days, old files are piling up in R2; investigate then.
 
 ---
 

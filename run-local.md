@@ -33,19 +33,19 @@ Litestream is not available via Homebrew. Install from the GitHub release:
 
 ```sh
 # Apple Silicon (arm64) — most Macs since 2020
-curl -L https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-darwin-arm64.zip \
-  -o /tmp/litestream.zip
-unzip /tmp/litestream.zip -d /tmp/
+curl -L https://github.com/benbjohnson/litestream/releases/download/v0.5.6/litestream-0.5.6-darwin-arm64.tar.gz \
+  -o /tmp/litestream.tar.gz
+tar -xzf /tmp/litestream.tar.gz -C /tmp/ litestream
 sudo mv /tmp/litestream /usr/local/bin/
 
-# Intel (amd64)
-curl -L https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-darwin-amd64.zip \
-  -o /tmp/litestream.zip
-unzip /tmp/litestream.zip -d /tmp/
+# Intel (x86_64)
+curl -L https://github.com/benbjohnson/litestream/releases/download/v0.5.6/litestream-0.5.6-darwin-x86_64.tar.gz \
+  -o /tmp/litestream.tar.gz
+tar -xzf /tmp/litestream.tar.gz -C /tmp/ litestream
 sudo mv /tmp/litestream /usr/local/bin/
 ```
 
-Verify: `litestream version`
+Verify: `litestream version` should print 0.5.6, the same version as production. `litestream.yml` uses 0.5 keys.
 
 ---
 

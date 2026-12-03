@@ -22,7 +22,9 @@ docker run -d --name sde-s3 --network sde-e2e chrislusf/seaweedfs:latest \
 trap 'docker rm -f sde-s3 >/dev/null 2>&1 || true' EXIT
 
 echo "[e2e] building test image"
-docker build -q --platform linux/amd64 -t sde-e2e-linux e2e/ >/dev/null
+LITESTREAM_VERSION="${LITESTREAM_VERSION:-0.5.6}" # override to match the VPS
+echo "[e2e] litestream $LITESTREAM_VERSION"
+docker build -q --platform linux/amd64 --build-arg LITESTREAM_VERSION="$LITESTREAM_VERSION" -t sde-e2e-linux e2e/ >/dev/null
 
 echo "[e2e] running in linux/amd64 container"
 docker run --rm --platform linux/amd64 --network sde-e2e \
